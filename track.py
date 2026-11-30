@@ -1059,7 +1059,8 @@ function expDrawLabels(ctx,W,H,scl,lstyle){
   const fsM=lblSizeMap(cand);
   const boxes=[];
   ctx.textAlign='center';ctx.textBaseline='middle';
-  for(const c of cand){
+  /* 与页面一致：按屏幕 x 从左到右落位 */
+  for(const c of cand.slice().sort((a,b)=>a.sx-b.sx)){
     const st=c.st, f=(fsM.get(c)||WP.fs)*scl;
     ctx.font=(st.bold?'800 ':'500 ')+f+'px system-ui,"Microsoft YaHei",sans-serif';
     const bw=ctx.measureText(st.text).width+f*1.04+2*st.bw*scl;
@@ -1068,14 +1069,9 @@ function expDrawLabels(ctx,W,H,scl,lstyle){
     let y=(-c.v.y*.5+.5)*H;
     if(x<-60*scl||x>W+60*scl||y<-60*scl||y>H+60*scl)continue;
     const hwB=bw/2;
-    /* 与页面同一套候选位：上方居中 → 上方左右 → 下方三档，放不下才不画 */
-    let pick=null;
-    for(const s of lblSlots(x,y,bw,bh,scl)){
-      if(s.x-hwB<0 || s.x+hwB>W || s.y0<0 || s.y1>H)continue;
-      if(boxes.some(function(b){return s.x-hwB<b.x1+3*scl && s.x+hwB>b.x0-3*scl
-        && s.y0<b.y1+2*scl && s.y1>b.y0-2*scl;}))continue;
-      pick=s; break;
-    }
+    /* 与页面同一套落位：同行左右让位优先，其次上移/下移 */
+    const pick=lblPlace(x,y,bw,bh,scl,boxes,
+      function(x0,x1,y0,y1){return x0>=0&&x1<=W&&y0>=0&&y1<=H;});
     if(!pick)continue;
     boxes.push({x0:pick.x-hwB,x1:pick.x+hwB,y0:pick.y0,y1:pick.y1});
     const left=pick.x-bw/2, top=pick.y0;
@@ -3257,23 +3253,43 @@ function lblSizeMap(cand){
 }
 /* 盒子高（CSS：line-height 1.2 + 上下内边距 .18em×2 + 边框）：排版/避让都用它 */
 function lblBoxH(fs){return fs*1.56+2;}
-/* 标签候选位：先上方居中，再上方左右错开（扇形展开，避免上下叠成一串），
-   然后下方居中 / 下方左右；都放不下才隐藏。参数 ay 是落点屏幕 Y，lead 只用来判断「是否被挪过」。 */
-function lblSlots(ax, ay, bw, bh, scl){
-  const u=scl||1, gap=18*u, step=bh+4*u, side=bw*.62, out=[];
-  const mk=(cx,k,mode)=>{
-    if(mode==='up'){const y1=ay-gap-k*step;
-      return {x:cx,y0:y1-bh,y1:y1,mode:'up',lead:gap+k*step};}
-    const y0=ay+gap+k*step;
-    return {x:cx,y0:y0,y1:y0+bh,mode:'down',lead:gap+k*step};
-  };
-  out.push(mk(ax,0,'up'));
-  out.push(mk(ax+side,1,'up'));
-  out.push(mk(ax-side,1,'up'));
-  out.push(mk(ax,0,'down'));
-  out.push(mk(ax+side,1,'down'));
-  out.push(mk(ax-side,1,'down'));
-  return out;
+/* 标签落位：四个候选行（正上方 / 上移一格 / 正下方 / 下移一格），
+   每行先试居中，撞了就在同一行向左或向右让开刚好够的距离（取挪得少的一侧）。
+   最后按「位移代价」取最优：竖直位移按 4.5 倍计权，所以宁可左右错开 200 px，
+   也不往上飘一格 —— 标签离落点近才像标注，飞到半空就散了。
+   返回 {x,y0,y1,mode,lead}；lead = 落点到盒边的最近距离，用来判断要不要画引导线。 */
+function lblPlace(ax, ay, bw, bh, scl, boxes, inb){
+  const u=scl||1, gap=18*u, step=bh+4*u, hwB=bw*.5, pad=3*u, vpad=2*u;
+  const ideal=ay-gap-bh*.5;                 /* 默认位的盒中心 y，作为位移代价的基准 */
+  const rows=[
+    {y0:ay-gap-bh,      y1:ay-gap,          mode:'up',   vgap:gap},
+    {y0:ay-gap-bh-step, y1:ay-gap-step,     mode:'up',   vgap:gap+step},
+    {y0:ay+gap,         y1:ay+gap+bh,       mode:'down', vgap:gap},
+    {y0:ay+gap+step,    y1:ay+gap+step+bh,  mode:'down', vgap:gap+step}
+  ];
+  const clash=(x,y0,y1)=>boxes.some(b=>x-hwB<b.x1+pad && x+hwB>b.x0-pad
+                                     && y0<b.y1+vpad && y1>b.y0-vpad);
+  let best=null;
+  for(const r of rows){
+    const ok=x=>inb(x-hwB,x+hwB,r.y0,r.y1) && !clash(x,r.y0,r.y1);
+    /* 居中被占时，让位量按「撞到的每个盒子」算：右缘贴对方左缘 / 左缘贴对方右缘 */
+    const xs=[ax];
+    for(const b of boxes){
+      if(!(r.y0<b.y1+vpad && r.y1>b.y0-vpad))continue;
+      xs.push(b.x1+pad+hwB, b.x0-pad-hwB);
+    }
+    for(const x of xs){
+      const dx=x-ax;
+      if(Math.abs(dx)>bw*1.2)continue;
+      if(!ok(x))continue;
+      const cost=Math.hypot(dx,((r.y0+r.y1)*.5-ideal)*4.5);
+      if(!best || cost<best.cost){
+        best={x:x, y0:r.y0, y1:r.y1, mode:r.mode, cost:cost,
+              lead:Math.hypot(Math.max(0,Math.abs(dx)-hwB), r.vgap)};
+      }
+    }
+  }
+  return best;
 }
 function updateLabels(){
   /* 面板收起是 transform 过渡，applyAspect 的 260ms 定时器会踩在中间帧上；
@@ -3336,7 +3352,9 @@ function updateLabels(){
     const o=c.o, sz=Math.round((fsM.get(c)||WP.fs)*10)/10;
     if(o._fs!==sz){o._fs=sz;o.el.style.fontSize=sz+'px';}
   }
-  for(const c of cand){
+  /* 落位顺序按屏幕 x 从左到右：左边的标签先占位，右边的往右让，
+     这样「谁在左谁在右」和地图上的先后一致，不会互相抢同一边的空间 */
+  for(const c of cand.slice().sort((a,b)=>a.sx-b.sx)){
     const o=c.o, v=c.v, fsz=o._fs||WP.fs, bh=lblBoxH(fsz);
     let x=VX+(v.x*.5+.5)*VW, y=VY+(-v.y*.5+.5)*VH;
     /* 锚点已经出画的标签不必占位，否则会把画面内的标签顶开 */
@@ -3344,20 +3362,15 @@ function updateLabels(){
       o.el.style.display='none'; o.el.style.opacity='1'; continue;
     }
     const bw=Math.max(o.el.offsetWidth,60), hwB=bw/2;
-    /* 先在上方找空位，挤满翻到下方，仍放不下才隐藏；不再一路往天上叠 */
-    let pick=null;
-    for(const s of lblSlots(x,y,bw,bh)){
-      if(s.x-hwB<BX || s.x+hwB>BX+BW || s.y0<BY || s.y1>BY+BH)continue;
-      if(boxes.some(b=>s.x-hwB<b.x1+3 && s.x+hwB>b.x0-3
-                     && s.y0<b.y1+2 && s.y1>b.y0-2))continue;
-      pick=s; break;
-    }
+    /* 与页面同一套落位：同行左右让位优先，其次上移/下移 */
+    let pick=lblPlace(x,y,bw,bh,1,boxes,
+      (x0,x1,y0,y1)=>x0>=BX && x1<=BX+BW && y0>=BY && y1<=BY+BH);
     if(!pick){o.el.style.display='none'; continue;}
     boxes.push({x0:pick.x-hwB,x1:pick.x+hwB,y0:pick.y0,y1:pick.y1});
     o.el.style.left=pick.x+'px';
     o.el.style.top=(pick.mode==='up'?pick.y1:pick.y0)+'px';
     o.el.style.transform=pick.mode==='up'?'translate(-50%,-100%)':'translate(-50%,0)';
-    /* 挪过位才画引导线：默认贴点上方 6px 的标签保持原样，不加任何线 */
+    /* 挪过位才画引导线：正上方居中（离落点 18 px）的标签不加线 */
     const ld=o._ldr||(o._ldr=o.el.querySelector('.ldr'));
     const left=pick.x-bw/2, top=pick.y0;
     if(ld){
