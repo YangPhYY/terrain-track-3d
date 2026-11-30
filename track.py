@@ -648,6 +648,11 @@ background:var(--trk,#ff4d1a);margin-right:5px}
 background:rgba(255,255,255,.92);border:1px solid var(--trk,#ff8a63);color:#9d3412;font-size:11px;
 line-height:1.2;padding:.18em .52em;border-radius:.3em;box-shadow:0 1px 4px rgba(0,0,0,.12)}
 .lbl.end{border-color:#185fa5;color:#185fa5}
+/* 被避让挪开的标签画一条细引导线连回落点，避免看着像飘在半空 */
+.lbl .ldr{position:absolute;height:1.5px;margin-top:-.75px;background:#8a8a8a;opacity:.85;
+pointer-events:none;display:none;transform-origin:0 50%}
+.lbl .ldr::after{content:'';position:absolute;right:-2px;top:50%;width:4px;height:4px;
+border-radius:50%;background:inherit;transform:translateY(-50%)}
 /* 轨迹样式调参台 */
 .panel{max-height:calc(100vh - 32px);overflow-y:auto}
 .trkStyle{margin:9px 0 2px;padding-top:8px;border-top:1px solid #e9edf3;
@@ -1052,7 +1057,7 @@ function expDrawLabels(ctx,W,H,scl,lstyle){
     c.on=(c.sx>0&&c.sx<W&&c.sy>0&&c.sy<H);
   }
   const fsM=lblSizeMap(cand);
-  const placed=[];
+  const boxes=[];
   ctx.textAlign='center';ctx.textBaseline='middle';
   for(const c of cand){
     const st=c.st, f=(fsM.get(c)||WP.fs)*scl;
@@ -1060,17 +1065,20 @@ function expDrawLabels(ctx,W,H,scl,lstyle){
     const bw=ctx.measureText(st.text).width+f*1.04+2*st.bw*scl;
     const bh=f*1.56+2*st.bw*scl;
     let x=(c.v.x*.5+.5)*W;          /* 下面按 hw 往里收（贴边标签不能切字），必须是 let */
-    let y=(-c.v.y*.5+.5)*H-6*scl;
+    let y=(-c.v.y*.5+.5)*H;
     if(x<-60*scl||x>W+60*scl||y<-60*scl||y>H+60*scl)continue;
-    const hwB=bw/2, hw=hwB+8*scl;
-    /* 与页面同一规则：盒子压到边框直接不画（不往里夹，避免标签脱开落点） */
-    if(x-hwB<0 || x+hwB>W || y>H || y-bh<0)continue;
-    const hit=function(){return placed.some(function(p){
-      return Math.abs(p.x-x)<p.hw+hw&&Math.abs(p.y-y)<Math.max(p.h,bh);});};
-    for(let k=0;k<3;k++){ if(!hit())break; y-=bh+4*scl; }
-    if(hit() || y-bh<0)continue;
-    placed.push({x:x,y:y,hw:hw,h:bh});
-    const left=x-bw/2, top=y-bh;
+    const hwB=bw/2;
+    /* 与页面同一套候选位：上方居中 → 上方左右 → 下方三档，放不下才不画 */
+    let pick=null;
+    for(const s of lblSlots(x,y,bw,bh,scl)){
+      if(s.x-hwB<0 || s.x+hwB>W || s.y0<0 || s.y1>H)continue;
+      if(boxes.some(function(b){return s.x-hwB<b.x1+3*scl && s.x+hwB>b.x0-3*scl
+        && s.y0<b.y1+2*scl && s.y1>b.y0-2*scl;}))continue;
+      pick=s; break;
+    }
+    if(!pick)continue;
+    boxes.push({x0:pick.x-hwB,x1:pick.x+hwB,y0:pick.y0,y1:pick.y1});
+    const left=pick.x-bw/2, top=pick.y0;
     ctx.save();
     ctx.shadowColor='rgba(0,0,0,.12)';ctx.shadowBlur=4*scl;ctx.shadowOffsetY=scl;
     ctx.fillStyle=st.bg||'rgba(255,255,255,.93)';
@@ -1082,6 +1090,15 @@ function expDrawLabels(ctx,W,H,scl,lstyle){
     if(st.fmt===3){ctx.strokeStyle='rgba(255,255,255,.9)';ctx.lineWidth=Math.max(1,2*scl);
       ctx.strokeText(st.text,x,top+bh/2);}  /* 黑底彩字：浅描边让细笔画缩完还在 */
     ctx.fillText(st.text,x,top+bh/2);
+    /* 被挪开的标签补一条引导线（与页面同色同透明度），落点始终看得见 */
+    if(pick.lead>18.5*scl){
+      const sx=Math.min(Math.max(x,left),left+bw), sy=Math.min(Math.max(y,top),top+bh);
+      ctx.save();ctx.globalAlpha=.85;ctx.strokeStyle=st.border;ctx.fillStyle=st.border;
+      ctx.lineWidth=Math.max(1,1.5*scl);
+      ctx.beginPath();ctx.moveTo(sx,sy);ctx.lineTo(x,y);ctx.stroke();
+      ctx.beginPath();ctx.arc(x,y,2*scl,0,6.2832);ctx.fill();
+      ctx.restore();
+    }
   }
 }
 async function expRun(opt){
@@ -2987,6 +3004,7 @@ renderWP();
 function label(text, x, y, z, cls, t){
   const d=document.createElement('div');
   d.className='lbl'+(cls?' '+cls:''); d.textContent=text;
+  const ld=document.createElement('i'); ld.className='ldr'; d.appendChild(ld);
   d.style.fontSize=WP.fs+'px';       /* 基准字号；推近时由 updateLabels 逐帧放大 */
   document.body.appendChild(d);
   labels.push({p:new THREE.Vector3(x,y,z),el:d,base:y,t:(t===undefined?null:t)});
@@ -3239,6 +3257,24 @@ function lblSizeMap(cand){
 }
 /* 盒子高（CSS：line-height 1.2 + 上下内边距 .18em×2 + 边框）：排版/避让都用它 */
 function lblBoxH(fs){return fs*1.56+2;}
+/* 标签候选位：先上方居中，再上方左右错开（扇形展开，避免上下叠成一串），
+   然后下方居中 / 下方左右；都放不下才隐藏。参数 ay 是落点屏幕 Y，lead 只用来判断「是否被挪过」。 */
+function lblSlots(ax, ay, bw, bh, scl){
+  const u=scl||1, gap=18*u, step=bh+4*u, side=bw*.62, out=[];
+  const mk=(cx,k,mode)=>{
+    if(mode==='up'){const y1=ay-gap-k*step;
+      return {x:cx,y0:y1-bh,y1:y1,mode:'up',lead:gap+k*step};}
+    const y0=ay+gap+k*step;
+    return {x:cx,y0:y0,y1:y0+bh,mode:'down',lead:gap+k*step};
+  };
+  out.push(mk(ax,0,'up'));
+  out.push(mk(ax+side,1,'up'));
+  out.push(mk(ax-side,1,'up'));
+  out.push(mk(ax,0,'down'));
+  out.push(mk(ax+side,1,'down'));
+  out.push(mk(ax-side,1,'down'));
+  return out;
+}
 function updateLabels(){
   /* 面板收起是 transform 过渡，applyAspect 的 260ms 定时器会踩在中间帧上；
      每次排标签前按 hideL/hideR 实时取 inset，动画期间也不会把 VIEW 夹成 120px。 */
@@ -3259,7 +3295,7 @@ function updateLabels(){
   camera.matrixWorld.extractBasis(_rx,_uy,_bz);
   const ang=Math.atan2(_north.dot(_rx),_north.dot(_uy));
   el('compassArrow').style.transform='rotate('+(ang*180/Math.PI)+'deg)';
-  const sy=group.scale.y, placed=[], cand=[];
+  const sy=group.scale.y, boxes=[], cand=[];
   /* 有画幅裁切时标签必须落在框内：原来按整窗换算，竖屏下标签会跑到框外 */
   const VX=CUTF?CUTF.x:0, VY=CUTF?CUTF.y:0,
         VW=CUTF?CUTF.w:innerWidth, VH=CUTF?CUTF.h:innerHeight;
@@ -3302,23 +3338,44 @@ function updateLabels(){
   }
   for(const c of cand){
     const o=c.o, v=c.v, fsz=o._fs||WP.fs, bh=lblBoxH(fsz);
-    let x=VX+(v.x*.5+.5)*VW, y=VY+(-v.y*.5+.5)*VH-6;
+    let x=VX+(v.x*.5+.5)*VW, y=VY+(-v.y*.5+.5)*VH;
     /* 锚点已经出画的标签不必占位，否则会把画面内的标签顶开 */
     if(x<BX-200 || x>BX+BW+200 || y<BY-200 || y>BY+BH+200){
       o.el.style.display='none'; o.el.style.opacity='1'; continue;
     }
-    const hwB=Math.max(o.el.offsetWidth,60)/2, hw=hwB+8;
-    /* 压边就隐藏，不再往里夹：夹回来会让标签脱开落点，还会滑到面板底下只剩半截 */
-    if(x-hwB<BX || x+hwB>BX+BW || y>BY+BH || y-bh<BY){
-      o.el.style.display='none'; continue;
+    const bw=Math.max(o.el.offsetWidth,60), hwB=bw/2;
+    /* 先在上方找空位，挤满翻到下方，仍放不下才隐藏；不再一路往天上叠 */
+    let pick=null;
+    for(const s of lblSlots(x,y,bw,bh)){
+      if(s.x-hwB<BX || s.x+hwB>BX+BW || s.y0<BY || s.y1>BY+BH)continue;
+      if(boxes.some(b=>s.x-hwB<b.x1+3 && s.x+hwB>b.x0-3
+                     && s.y0<b.y1+2 && s.y1>b.y0-2))continue;
+      pick=s; break;
     }
-    const hit=()=>placed.some(p=>Math.abs(p.x-x)<p.hw+hw
-                                 &&Math.abs(p.y-y)<Math.max(p.h,bh));
-    for(let k=0;k<3;k++){ if(!hit())break; y-=bh+4; }
-    /* 上移后可能顶出上边框：同样直接不画，别再往下推（推回去就压到别的标签） */
-    if(hit() || y-bh<BY){o.el.style.display='none'; continue;}
-    placed.push({x:x,y:y,hw:hw,h:bh});
-    o.el.style.left=x+'px'; o.el.style.top=y+'px';
+    if(!pick){o.el.style.display='none'; continue;}
+    boxes.push({x0:pick.x-hwB,x1:pick.x+hwB,y0:pick.y0,y1:pick.y1});
+    o.el.style.left=pick.x+'px';
+    o.el.style.top=(pick.mode==='up'?pick.y1:pick.y0)+'px';
+    o.el.style.transform=pick.mode==='up'?'translate(-50%,-100%)':'translate(-50%,0)';
+    /* 挪过位才画引导线：默认贴点上方 6px 的标签保持原样，不加任何线 */
+    const ld=o._ldr||(o._ldr=o.el.querySelector('.ldr'));
+    const left=pick.x-bw/2, top=pick.y0;
+    if(ld){
+      const on=pick.lead>18.5;
+      ld.style.display=on?'block':'none';
+      if(on){
+        /* 起点取盒子边框上离落点最近的一点：横移过的标签从侧边角上拉线，不强行走底边中线 */
+        const sx=Math.min(Math.max(x,left),left+bw), sy=Math.min(Math.max(y,top),top+bh);
+        const ex=sx-left, ey=sy-top, dx=x-sx, dy=y-sy;
+        ld.style.left=ex+'px'; ld.style.top=ey+'px';
+        ld.style.width=Math.hypot(dx,dy)+'px';
+        ld.style.transform='rotate('+(Math.atan2(dy,dx)*180/Math.PI)+'deg)';
+        /* 引导线用标签自己的描边色（途径点各自配色），不跟文字色走：深底白字时白线看不见 */
+        const bc=o.el.style.borderColor||'';
+        if(o._lbc!==bc){o._lbc=bc;o._lc=bc||getComputedStyle(o.el).borderTopColor;}
+        ld.style.background=o._lc;
+      }
+    }
   }
 }
 el('focusTrk').onclick=()=>{
