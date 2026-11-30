@@ -14,7 +14,7 @@ description_en: |
   Build an interactive three.js mountain diorama from a GeoJSON outline + KML track,
   with DEM/satellite tiles, ground-snapped track, stylized/satellite modes, waypoints,
   camera keyframes, offline single-file build, and frame-by-frame video export.
-version: 1.3.1
+version: 1.5.0
 agent_created: true
 license: MIT
 category: media
@@ -24,8 +24,8 @@ platforms:
 
 # 山地 3D 沙盘 + 轨迹叠加
 
-> **完整手册**：`MAKING_RULES.md`（仓库根目录）——换区域前必读，含全部数值依据与 49 条踩坑
-> **参考工程**：本仓库本身就是参考工程（结构完整、可直接复制一份改区域常量）
+> **完整手册**：`D:\agent\svg3d\terrain-hd\MAKING_RULES.md`（换区域前必读，含全部数值依据与 50 条踩坑）
+> **参考工程**：`D:\agent\svg3d\terrain-hd`（结构完整、可直接复制；2026-11-30 已把马头山引擎去寨门后回移，含侧壁随图取色 / 接地柔影）
 
 ## 铁律（违反必返工）
 
@@ -67,13 +67,14 @@ python3 build.py --dry-run --buffer=250     # 只打印窗口，不联网、不�
 
 ```bash
 cd /d/agent/svg3d/terrain-hd          # 或新区域目录
-python3 bootstrap_bbox.py --kml "新轨迹.kml"   # 0) 新目录必需：占位 track.json
-python3 build.py --dry-run --buffer=80        # 1) 先看窗口，跟用户确认
-python3 build.py --sat=esri --z-sat=18       # 2) 建地形（务必显式带这两个参数）
-python3 track.py                              # 3) 重新贴轨迹 + 注入页面 + 出单文件版
-python3 video.py                              # 4) 出视频页（可选）
-# 5) 预览：python3 -m http.server 8766 --directory <目录>  → http://127.0.0.1:8766/index.html
-# 6) 页面调参 → 面板顶部「⬇ 导出 MP4」直接出片（推荐）
+python3 track.py --check --kml="新轨迹.kml"    # 0) 体检：重复点/缺口/折返/高程跳变/窗口（只读，必须用等号）
+python3 bootstrap_bbox.py --kml "新轨迹.kml"   # 1) 新目录必需：占位 track.json
+python3 build.py --dry-run --buffer=80        # 2) 先看窗口，跟用户确认
+python3 build.py --sat=esri --z-sat=18       # 3) 建地形（务必显式带这两个参数）
+python3 track.py                              # 4) 重新贴轨迹 + 注入页面 + 出单文件版
+python3 video.py                              # 5) 出视频页（可选）
+# 6) 预览：python3 -m http.server 8766 --directory <目录>  → http://127.0.0.1:8766/index.html
+# 7) 页面调参 → 面板顶部「⬇ 导出 MP4」直接出片（推荐）
 #    或点「复制参数」→ 参数串交给 render_frames.mjs（无人值守/批量）
 ```
 
@@ -103,7 +104,7 @@ cd /d/agent/svg3d
 mkdir -p <新区域名> && cd <新区域名>
 # 复制工程骨架（不复制历史帧和备份）
 cp -r ../terrain-hd/{build.py,track.py,bootstrap_bbox.py,video.py,make_standalone.py,render_frames.mjs,index.template.html,vendor} .
-cp -r ../terrain-hd/{_cam_check.mjs,_play_check.mjs,_diag.mjs,MAKING_RULES.md} .
+cp -r ../terrain-hd/{_cam_check.mjs,_cam_tpl_check.mjs,_play_check.mjs,_panel_check.mjs,_lbl_check.mjs,_style_check.mjs,_edge_check.mjs,_gsh_check.mjs,_az_fix_check.mjs,_probe.mjs,_diag.mjs,MAKING_RULES.md} .
 ```
 
 然后只改这几行（其余常量保持）：
@@ -125,6 +126,9 @@ cp -r ../terrain-hd/{_cam_check.mjs,_play_check.mjs,_diag.mjs,MAKING_RULES.md} .
 |---|---|---|
 | 收起两侧面板 | 屏幕左右边缘中部的竖条把手；或按 `[` 收左、`]` 收右、`H` 一起收/放 | 状态存 `localStorage['terrain.panel']`，刷新与单文件版都记得；`video.html` 里自动 `display:none` |
 | 运镜模板 | 途径点巡礼 / 沿线跟拍 / 环绕展示 / 高程跟随 / 俯冲进场 / 拉升退场 / 俯视平面 / 单点环绕 | 右侧「镜头控制」下方 8 个按钮，点一下覆盖分镜表；距离由 `fitR()` 按模型对角线**和当前画幅**自动算，换区域/换竖屏都不用改数字 |
+| **沙盘边缘** | 右侧「沙盘边缘」组：圆角 0–400 m（默认 **170**）、厚度 0–300 m（0=保留原始厚块）、配色 **随图**/土褐/白瓷/岩层/单色/混色 | 参数 `edge=1&erad=170&etk=0&esch=auto`。形状类参数只能重建几何（`CLIP/TP/NV` 是模块级常量），所以改完存本地 + 带全量参数重载一次，镜头/分镜不丢。**默认卫星写实 + 随图取色**，侧壁颜色从当前底图逐点采样；切「插画沙盘」时 `bndColors()` 自动换成顶面顶点色，边缘跟着插画走 |
+| 画面风格 | 插画沙盘 / 卫星写实，默认卫星 | 参数 `art=sat`；下拉框常驻面板顶部（**别放进 `#artOnly`**，否则选了卫星就再也切不回插画）。存档带版本号 `v:2` 才采信 |
+| **接地柔影** | 模型脚下一圈沿真实边界的柔灰影（不是日照阴影），卫星默认开；插画勾了托盘自动让位，取消托盘时接上 | 参数 `gsh=1`（只有关掉才进串 `gsh=0`），面板「接地柔影」勾选框。做法：`BND` 闭环 → canvas 两遍 `ctx.filter=blur()`（σ 9/26 m）→ 贴图铺在 `base_m−0.6`，`polygonOffset:-2/-2` 防 z-fighting |
 | 画幅裁切 | 9:16 / 16:9 切换后，取景框内就是成片画面 | 不只是遮罩：`applyAspect()` 同时改 `camera.aspect` + `renderer.setViewport/setScissor`，标签坐标也按框映射；切画幅会自动把中远景机位/分镜按新比例重算 |
 | 生长跟随镜头 | 相机方位贴着轨迹生长点走，前沿始终在画面中部 | `python3 _growcam.py 8 > _grow_shots.txt`，把结果替换参数串里的 `shots=`；固定角速度环绕会与轨迹反向、前沿频繁出画 |
 | 轨迹生长 | 轨迹从起点逐段长出 | 勾「轨迹生长」+ 起/用时，参数 `grow=1&grows=0&growd=4`；逐帧渲染靠 `window.__frameMode` 让位；球/标签按里程比例一起出现（`growT()` 把 t≥0.98 的末点按起点处理），探针要看 `opacity` |
@@ -133,6 +137,7 @@ cp -r ../terrain-hd/{_cam_check.mjs,_play_check.mjs,_diag.mjs,MAKING_RULES.md} .
 | 标签不透视（默认） | 被山体挡住的途径点标签自动隐藏 | 开关是右侧面板「标签透视（被山挡也显示）」，参数 `wpocc=1`；关着时低角度掠视不会出现背后标签透出来 |
 | 标签防拥挤 | 撞车的标签最多上移一格，再撞就直接隐藏，让位给**更近**的标签 | 以前是循环上移 8 次，低角度会把几个标签叠成一串；判定用相机距离排序 + 屏幕矩形相交 |
 | **标签字号联动** | 基准字号（1080p 画布，默认 34 px）+「随镜头放大」：**只有推到「放大距离」以内才动**，默认 800 m 起、420 m 到底、上限 3×，中间 smoothstep；**只放最近的 1 个**，其余保持基准 | 参数 `wpfs=9..48` `lblk=0..4`（0=关）`lbln=1..9` `lbld0/lbld1`。成片里 3D 画面常缩成 1/3 宽小窗，12 px 缩完只剩 4 px 等于没有，所以基准按**成片占比**定，不是按页面好看定。字号只由 `label()` 的行内 `font-size` 决定，`.lbl.wp` 里别再写死。门槛怎么定：先跑 `node _cam_tpl_check.mjs` 看各运镜模板的 `r=rMin~rMax`，让 d0 落在中景与近景之间（本区中景 1900 m、近景 620–870 m，取 800/420） |
+| **方位插值** | 分镜间方位按最短路径插值（跨 0° 不再倒退一圈）；模板刻意整圈（40→400 / 120→420 / 330→500）自动打 `abs:1` 原样正向绕；列表显示 `420° (+1圈)`；拖画布实时回写读数、跳帧与套模板后滑块同步 | 参数串第 9 段带 `abs`，老串 8 段仍兼容。量法：`node _az_fix_check.mjs`（4 组：跨接缝 / 整圈不折返 / 跟拍无跳变 / 参数串往返） |
 | **小窗预览** | 途径点区「小窗」按钮：把当前帧按 100/50/40/33% 缩出来，用导出同一套 `expDrawLabels()` 重画标签 | 不用反复出片去剪映里试字号；缩完看不清就是基准还不够大 |
 | 标签压边即隐藏 | 标签盒越出画幅（自由比例时是「两块面板之间」的可见区）就整条不画，不再往里夹 | 夹回来会让标签脱开落点、半截压在面板底下。边界在 `updateLabels()` 的 `BX/BW`；导出用 `0..W/H`。改完跑 `_lbl_check.mjs` 第 10 组。注意 `panelInsets()` 必须把 `display:none` 的面板当 0 占位，否则视频页可用宽度变 0、标签全消失 |
 | **网页直出视频** | 右侧面板**顶部**「⬇ 导出 MP4」：选 24/30/60 fps 与 720p–4K，点一下开始，进度条跑完自动下载 | 纯浏览器内 WebCodecs(H.264)+`mp4-muxer`，10 s 1080p60 ≈ 4 s 出片；尺寸跟「画幅」走（16:9→1920×1080、9:16→1080×1920）；标签按 canvas 2D 重画，导出时别切走标签页 |
@@ -146,6 +151,7 @@ cp -r ../terrain-hd/{_cam_check.mjs,_play_check.mjs,_diag.mjs,MAKING_RULES.md} .
 | 建模窗口 | 轨迹 bbox + **80 m/边**（包山用 250） | 轨迹占屏 60–70%，再大主体变小 |
 | 格距 `GRID_M` | 18 m | 800 m 窗口下 46×42 网格，面数适中 |
 | 底座 `BASE` | −22 m | 插画风要薄侧壁；−60 会出黑悬崖 |
+| 沙盘边缘 | 圆角 **170 m** + 保留原厚块 | 12 m 圆弧唇口 + 竖直侧壁；`volRatio` 0.955（直壁=1.0000 作基线）。侧壁不受光（`MeshBasicMaterial` + 顶点色），靠外法线假明暗，所以取色错一眼就看出竖条纹 |
 | DEM | Terrarium **z13**（≈30 m） | 精度与瓦片量平衡 |
 | 卫星 | Esri **z18** | 自用/剪辑首选；对外发布换天地图 img_w |
 | 轨迹管 | 半径 **4.2 m**，色 `ff4d1a`，白包边 1.8× | 1080 竖屏约 3–4 px |
@@ -198,7 +204,7 @@ cp -r ../terrain-hd/{_cam_check.mjs,_play_check.mjs,_diag.mjs,MAKING_RULES.md} .
 「模型 8 角点 / 轨迹采样点」入画数：**所有模板的最后一帧必须 `corner=8`（全览定格）**，
 环绕与俯视全程 `corner=8`，跟拍要求每帧有轨迹（`trk≥1`），且全程无 NaN。
 
-## 最容易错的 7 件事
+## 最容易错的 11 件事
 
 1. **整图镜像**：北必须映射到 `-z`（右手系），映射到 `+z` 俯视时东西反。
 2. **轨迹错位几百米**：网格索引是 `i*(NY+1)+j`，不是 `j*(NX+1)+i`（`build.py` 里的同名函数是死代码，别抄）。
@@ -208,6 +214,9 @@ cp -r ../terrain-hd/{_cam_check.mjs,_play_check.mjs,_diag.mjs,MAKING_RULES.md} .
 6. **`file://` 一直加载**：ES module 被 CORS 拦，用 `index_standalone.html` 或起 http 服务。
 7. **卫星图糊**：`build.py` 默认 `z16`，重跑必须显式 `--sat=esri --z-sat=18`。
 8. **渲出来是上一座山**：`render_frames.mjs` 的 `URL_BASE` 默认指旧区域端口 8766，新目录不改就渲旧工程，画面正常、不报错。单帧试镜还要注意：只给 1 条分镜会被丢弃，旧帧不删会被 `skipped`。
+9. **侧壁竖条纹 / 取色 `[null,null,null]`**：`D.uv` 是 **[u,v] 成对数组**，必须写 `D.uv[vid][k]`；写成 `D.uv[vid*2+k]` 拿到 `undefined` → 采样坐标 NaN。取到色之后还要沿边界环做 ±9 点环形平滑、再压向区域均值 62%，否则逐点原色跳变就是一条条竖棱。`__satProbe().avg` 与 `wall` 都非空才算通。
+10. **自检卡死 `CDP timeout: Runtime.evaluate`**：`returnByValue` 把 3 MB 的导出 dataURL 塞回主进程必超时（卫星图 1080p 静帧就 3.4 MB）。只回 `length` 与耗时，PNG 自己在页面里落盘。
+11. **接地柔影低机位闪烁 / 边缘一条直边**：3800 m 处 24-bit 深度精度约 0.86 m，柔影只比底面低 0.6 m，**必须开 `polygonOffset:-2/-2`**；canvas 每边外扩 2.4×羽化宽度，否则高斯尾巴被画布边裁断成直线。自检断言 `__gshProbe().aCorner < 0.02`。
 
 ## 换轨迹时额外三件事（两步路）
 
@@ -223,10 +232,16 @@ python3 build.py --sat=esri --z-sat=18 2>&1 | grep non_manifold   # 必须 =0
 # 2 轨迹贴地强校验（track.py 内置 assert，不通过会直接报错）
 python3 track.py
 # 3 浏览器自检
-node _cam_check.mjs && node _cam_tpl_check.mjs && node _play_check.mjs && node _panel_check.mjs && node _lbl_check.mjs && node _diag.mjs
+node _cam_check.mjs && node _cam_tpl_check.mjs && node _play_check.mjs && node _panel_check.mjs && node _lbl_check.mjs && node _edge_check.mjs && node _style_check.mjs && node _gsh_check.mjs && node _diag.mjs
 ```
 
+`_gsh_check.mjs` 覆盖接地柔影 10 组：卫星默认可见、无托盘；`ex=2` 跟随 `group.scale.y`；插画有托盘隐藏 / 取消托盘出现；`etk=60` 只留一层；`gsh=0` 关闭且 `__edgeQS()` 带参；默认参数串**不含** `gsh=`（老链接零回归）；开关三下同步；纹理统计（`nz/aC/aEdge/aCorner/featherM`）。
+
+`_edge_check.mjs` 覆盖 5 组：默认档几何（`nonmanifold=0` / `ring>100` / `volRatio` / `ccw` / `flipWall`）、卫星取色（`__satProbe().avg` 与 `wall` 都要非空且 wall 明显更暗）、插画取色（wall 偏暖赭、与卫星差 >40）、面板改圆角后重载生效（**别断言 `ring===404`，改半径环长会变**）、导出 GLB 面数 = 运行期面数。
+`_style_check.mjs` 覆盖画面风格双向切换：卫星下来拉框仍可见、能切回插画、`#pal` 出现、无 JS 异常，并出 `_style_check.png`。
+
 `_panel_check.mjs` 覆盖 13 组：左右把手收起/展开、`[` `]` `H`、刷新记忆、输入框内不触发、标签遮挡、标签不重叠、video 页不出 UI、单文件版可用。
+`_az_fix_check.mjs` 覆盖方位 4 组：跨接缝走短边、整圈模板不折返、跟拍/高程无 >180 跳变、参数串往返保留 `abs`。
 `_lbl_check.mjs` 覆盖标签字号联动 7 组：全览=基准、中景按距离梯度、近景封顶 3×、关掉回基准、参数串带 `lblk/lbln`、小窗预览出图、导出静帧与网页同源（并写 `_lbl_a~e*.png` 供目视）。
 
 人工确认：默认视角无镜像 → `?top=1` 正俯视对照真实地图 → 低角度掠视不穿地不腾空 → 9:16 主体不出框 → 单文件版双击可开。

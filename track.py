@@ -17,6 +17,217 @@ for _a in sys.argv[1:]:
         KML = _a.split("=", 1)[1].strip()
 if not os.path.isfile(KML):
     raise SystemExit("KML 不存在: %s（可用 --kml=路径 指定）" % KML)
+# ---------- 轨迹体检（--check）：只读 KML，不碰 mesh.json / track.json / 页面 ----------
+# 用法：python3 track.py --check --kml "E:\下载\新区域.kml" [--margin=250]
+# 换区域前先跑一遍：几何毛病（重复点、采样缺口、折返、陡升）与建模窗口一次看全。
+CHECK = any(_a in ("--check", "--preflight") for _a in sys.argv[1:])
+CHECK_MARGIN = 250.0
+for _a in sys.argv[1:]:
+    if _a.startswith("--margin="):
+        CHECK_MARGIN = float(_a.split("=", 1)[1])
+
+
+def _kml_read(path):
+    """只取轨迹点与时间戳；格式判定与 bootstrap_bbox.read_kml 一致（一律不纠偏）。"""
+    raw = open(path, encoding="utf-8-sig").read()
+    blocks = re.findall(r"<description>(.*?)</description>", raw, re.S)
+    desc = htmlmod.unescape(next((b for b in blocks if "轨迹点数" in b), ""))
+    pts, whens = [], []
+    if "<gx:Track>" in raw:
+        kind = "两步路 gx:Track · WGS84（未纠偏）"
+        blk = re.search(r"<gx:Track>(.*?)</gx:Track>", raw, re.S).group(1)
+        for c in re.findall(r"<gx:coord>(.*?)</gx:coord>", blk):
+            v = c.split()
+            if len(v) >= 2:
+                pts.append((float(v[0]), float(v[1]), float(v[2]) if len(v) > 2 else 0.0))
+        whens = re.findall(r"<when>(.*?)</when>", blk)
+    else:
+        kind = "奥维 LineString · CGCS2000（约等于 WGS84，未纠偏）"
+        for blk in re.findall(r"<LineString>\s*<coordinates>(.*?)</coordinates>", raw, re.S):
+            for c in blk.split():
+                v = c.split(",")
+                if len(v) >= 2:
+                    pts.append((float(v[0]), float(v[1]),
+                                float(v[2]) if len(v) > 2 and v[2] else 0.0))
+    if len(whens) != len(pts):
+        whens = [""] * len(pts)
+    return pts, whens, kind, desc
+
+
+def _check_report(path):
+    pts, whens, kind, desc = _kml_read(path)
+    n = len(pts)
+    if n < 2:
+        raise SystemExit("轨迹点不足 2 个：%d" % n)
+    lons, lats = [p[0] for p in pts], [p[1] for p in pts]
+    lat0 = (min(lats) + max(lats)) / 2
+    rad = math.radians(lat0)
+    m_lat = 111132.92 - 559.82 * math.cos(2 * rad) + 1.175 * math.cos(4 * rad)
+    m_lon = 111412.84 * math.cos(rad) - 93.5 * math.cos(3 * rad)
+
+    def dd(a, b):
+        return math.hypot((b[0] - a[0]) * m_lon, (b[1] - a[1]) * m_lat)
+
+    seg = [dd(a, b) for a, b in zip(pts, pts[1:])]
+    length = sum(seg)
+    dz = [b[2] - a[2] for a, b in zip(pts, pts[1:])]
+    ascent = sum(max(0.0, d) for d in dz)
+    descent = sum(max(0.0, -d) for d in dz)
+    zmin, zmax = min(p[2] for p in pts), max(p[2] for p in pts)
+    w_m = (max(lons) - min(lons)) * m_lon
+    h_m = (max(lats) - min(lats)) * m_lat
+    close_m = dd(pts[0], pts[-1])
+
+    # 重复点：相邻 <0.5 m（两步路高频采样常见，会让 CatmullRom 零切向 → 轨迹管 NaN）
+    dup_idx = [i for i, s in enumerate(seg) if s < 0.5]
+    gap_i = max(range(len(seg)), key=lambda i: seg[i]) if seg else 0
+    gap_m = seg[gap_i] if seg else 0.0
+
+    # 折返重叠：10 m 加密后，沿路相隔 >300 m 但空间上 <25 m 的点对（同 health.ts）
+    fine = []
+    for a, b in zip(pts, pts[1:]):
+        k = max(1, int(dd(a, b) // 10))
+        for t in range(k):
+            fine.append((a[0] + (b[0] - a[0]) * t / k, a[1] + (b[1] - a[1]) * t / k))
+    fine.append((pts[-1][0], pts[-1][1]))
+    cum = [0.0]
+    for i in range(1, len(fine)):
+        cum.append(cum[-1] + dd(fine[i - 1], fine[i]))
+    hit = set()
+    for i in range(0, len(fine), 3):
+        for j in range(i + 1, len(fine), 3):
+            if cum[j] - cum[i] > 300 and dd(fine[i], fine[j]) < 25:
+                hit.add(j)
+    overlap = len(hit) * 10
+
+    # 高程跳变：相邻段水平 <15 m 却高差 ≥10 m（>67% 坡度），徒步不可能，多为气压/GPS 高程跳点
+    jumps = [(i, dz[i], seg[i]) for i in range(len(seg)) if abs(dz[i]) >= 10 and seg[i] <= 15]
+    jump_idx = {i for i, _, _ in jumps}
+
+    # 陡升：每 100 m 里程窗口的净爬升，报最大坡度；跳过含高程跳变的窗口，避免假陡坡
+    s_cum = [0.0]
+    for s in seg:
+        s_cum.append(s_cum[-1] + s)
+    worst_rate, worst_at, j = 0.0, 0, 1
+    slope_evald = False
+    for i in range(n):
+        j = max(j, i + 1)
+        while j < n and s_cum[j] - s_cum[i] < 100:
+            j += 1
+        if j >= n:
+            break
+        if any(k in jump_idx for k in range(i, j)):
+            continue
+        slope_evald = True
+        run = s_cum[j] - s_cum[i]
+        rate = (pts[j][2] - pts[i][2]) / run * 100
+        if abs(rate) > abs(worst_rate):
+            worst_rate, worst_at = rate, i
+
+    # 时间
+    dur_txt, when_txt = "", ""
+    if whens[0] and whens[-1] and whens[0] != whens[-1]:
+        from datetime import datetime, timedelta
+        try:
+            t0 = datetime.strptime(whens[0][:19], "%Y-%m-%dT%H:%M:%S")
+            t1 = datetime.strptime(whens[-1][:19], "%Y-%m-%dT%H:%M:%S")
+            mins = int((t1 - t0).total_seconds() // 60)
+            dur_txt = "%dh%02dm" % (mins // 60, mins % 60)
+            when_txt = (t0 + timedelta(hours=8)).strftime("%m-%d %H:%M") + " 起"
+        except Exception:
+            pass
+
+    def claim(key):
+        m = re.search(key + r"[:：]\s*(-?[\d.]+)", desc)
+        return float(m.group(1)) if m else None
+
+    def verdict(ok, warn_msg, ok_msg):
+        return ("OK  ", ok_msg) if ok else ("WARN", warn_msg)
+
+    def line(label, tag, text):
+        print("%-4s %s  %s" % (tag, label, text))
+
+    print("=" * 64)
+    print("轨迹体检  " + os.path.basename(path))
+    print("=" * 64)
+    print("格式    " + kind)
+    c_pts = claim("轨迹点数")
+    print("点数    %d%s" % (n, "（KML 描述 %d）" % c_pts if c_pts else ""))
+    if when_txt:
+        print("时间    %s  历时 %s" % (when_txt, dur_txt))
+    print("里程    %.2f km%s" % (length / 1000,
+          "（KML 描述 %.2f km）" % (claim("本段里程") / 1000) if claim("本段里程") else ""))
+    print("海拔    %.1f – %.1f m   累计爬升 %.0f m / 下降 %.0f m"
+          % (zmin, zmax, ascent, descent))
+    print("范围    %.6f,%.6f → %.6f,%.6f" % (min(lons), min(lats), max(lons), max(lats)))
+    print("        轨迹外接 %.2f km × %.2f km（东 × 北），面积 %.2f km²"
+          % (w_m / 1000, h_m / 1000, w_m * h_m / 1e6))
+    print("闭合    起终点相距 %.0f m → %s" % (close_m, "环线" if close_m < 80 else "非环线"))
+    print("-" * 64)
+    line("重复点", *verdict(not dup_idx, "重复点 %d 处（相邻 <0.5 m，第 %s 点起）"
+                           % (len(dup_idx), dup_idx[0] + 1 if dup_idx else "-"),
+                           "重复点 0（相邻均 >0.5 m）"))
+    line("缺口", *verdict(gap_m <= 200, "采样缺口 %.0f m（第 %d → %d 点）" % (gap_m, gap_i + 1, gap_i + 2),
+                         "采样缺口 最大 %.0f m" % gap_m))
+    line("折返", *verdict(overlap <= 300, "折返重叠 约 %.0f m（沿路 >300 m 又回到 25 m 内）" % overlap,
+                         "折返重叠 约 %.0f m" % overlap))
+    if jumps:
+        jw = max(jumps, key=lambda t: abs(t[1]))
+        line("高程跳变", "WARN", "%d 处（最大 %+.0f m / %.0f m，第 %d 点）→ KML 高程贴地会顿挫"
+             % (len(jumps), jw[1], jw[2], jw[0] + 2))
+    else:
+        line("高程跳变", "OK  ", "0 处（相邻段无 >10 m 突跳）")
+    if slope_evald:
+        tail = "（100 m 窗口，跳过含跳变段）" if jumps else "（100 m 窗口）"
+        line("坡度", *verdict(abs(worst_rate) <= 50, "陡坡 %.0f%%（第 %d 点，里程 %.2f km）%s"
+                             % (worst_rate, worst_at + 1, s_cum[worst_at] / 1000, tail),
+                             "最大坡度 %.0f%%%s" % (worst_rate, tail)))
+    else:
+        line("坡度", "OK  ", "每个 100 m 窗口都含高程跳变，坡度不评估")
+    print("-" * 64)
+
+    # 窗口：有 mesh.json 才比，且只有过半点在窗口内才算「同区域」
+    meta = None
+    try:
+        meta = json.load(open(os.path.join(HERE, "mesh.json"), encoding="utf-8"))["meta"]
+    except Exception:
+        pass
+    box = meta["bbox_wgs84"] if meta else None
+    inside_n = sum(box[0] <= p[0] <= box[2] and box[1] <= p[1] <= box[3] for p in pts) if box else 0
+    if box and inside_n >= n * 0.5:
+        print("窗口    当前 mesh %.2f × %.2f km，轨迹 %d/%d 点在窗口内"
+              % ((box[2] - box[0]) * m_lon / 1000, (box[3] - box[1]) * m_lat / 1000,
+                 inside_n, n))
+        out = [i for i, p in enumerate(pts)
+               if not (box[0] <= p[0] <= box[2] and box[1] <= p[1] <= box[3])]
+        if out:
+            print("        出界 %d 点（第 %s 点），贴地时会被舍弃"
+                  % (len(out), "、".join(str(i + 1) for i in out[:8])
+                     + ("…" if len(out) > 8 else "")))
+        else:
+            print("        轨迹完整落在窗口内")
+    else:
+        if box:
+            print("窗口    与当前 mesh 无交集（%d/%d 点在窗口内）→ 视为新区域" % (inside_n, n))
+        else:
+            print("窗口    当前目录没有 mesh.json → 新区域")
+        sw = w_m + 2 * CHECK_MARGIN
+        sh = h_m + 2 * CHECK_MARGIN
+        print("        建议窗口 %.2f × %.2f km（轨迹外接 + %.0f m/边）"
+              % (sw / 1000, sh / 1000, CHECK_MARGIN))
+        print("        中心    %.6f,%.6f" % ((min(lons) + max(lons)) / 2,
+                                            (min(lats) + max(lats)) / 2))
+        print("        GRID_M  %s" % ("22–25（窗口 >1.2 km）" if max(sw, sh) > 1200
+                                      else "18（窗口 ≤1.2 km）"))
+        print("        下一步  python3 bootstrap_bbox.py --kml \"%s\"" % path)
+        print("                python3 build.py --sat=esri --z-sat=18")
+    print("=" * 64)
+
+
+if CHECK:
+    _check_report(KML)
+    raise SystemExit(0)
+
 LIFT = 7.0          # 精确贴地后仅需微量抬升，避免 z-fighting（模型单位 m）
 # ---- 轨迹外观默认值；页面上可实时调节并自动保存在浏览器，导出视频可复用 ----
 TUBE_R = 4.2        # 轨迹管半径（m）
@@ -281,6 +492,7 @@ meta = {
     "time_start": whens[0], "time_end": whens[-1],
     "dem": M["dem"], "imagery": M["imagery"], "bbox": box,
 }
+
 data = {"meta": meta, "segments": segments, "markers": markers,
         "endpoints": endpoints, "profile": profile, "lift": LIFT,
         "tube_r": TUBE_R, "style": TRACK_STYLE, "wp": WAYPOINT_DEF,
@@ -288,6 +500,29 @@ data = {"meta": meta, "segments": segments, "markers": markers,
         "aspect": DEFAULT_ASPECT}
 open(os.path.join(HERE, "track.json"), "w", encoding="utf-8").write(
     json.dumps(data, ensure_ascii=False, separators=(",", ":")))
+
+# 首次生成 track_style.json（页面「复制参数」的出厂版）：只写一次，不覆盖用户调好的参数
+_ts_path = os.path.join(HERE, "track_style.json")
+if not os.path.exists(_ts_path):
+    _cam = DEFAULT_SHOTS[0]
+    _camf = ["az", "el", "r", "tx", "ty", "tz", "fov"]
+    open(_ts_path, "w", encoding="utf-8").write(json.dumps({
+        "art": "sat", "pal": "autumn",
+        "trkw": TUBE_R, "trkc": TRACK_COLOR, "trkhl": HALO_SCALE, "trkhc": HALO_COLOR,
+        "trkop": TRACK_OPACITY, "trklift": LIFT,
+        "trkx": 0, "trkauto": 1 if TRACK_STYLE["auto"] else 0,
+        "trkshadow": 1 if TRACK_STYLE["shadow"] else 0,
+        "wp": "", "wpsz": WAYPOINT_DEF["size"], "wpfs": WAYPOINT_DEF["fs"],
+        "cam": "_".join("%.1f" % float(_cam[k]) for k in _camf),
+        "shots": "~".join("_".join(["%.2f" % s["t"]] +
+                                   ["%.1f" % float(s[k]) for k in _camf]) for s in DEFAULT_SHOTS),
+        "dur": DEFAULT_DURATION, "asp": DEFAULT_ASPECT, "ex": 1.0,
+        "lblk": 3, "lbln": 1, "lbld0": 800, "lbld1": 420,
+        "edge": "1", "erad": "170", "etk": "0",
+        "ebw": "10", "ebh": "12", "eseg": "3", "eprof": "r",
+        "etw": "30", "evseg": "12", "esch": "auto",
+    }, ensure_ascii=False, indent=1))
+
 
 # 落在范围内的轨迹导出为 WGS84 GeoJSON，便于在其它 GIS 里核对落点
 features = []
@@ -382,9 +617,13 @@ background:transparent;padding:1px 2px;border-radius:3px}
 .camRow .camDel{border:0;background:none;color:#a5afbd;cursor:pointer;
 font-size:14px;padding:0;line-height:1;flex:none}
 .camRow .camDel:hover{color:#d33}
-.camAsp{display:flex;gap:4px;margin-top:5px;align-items:center;
+.camAsp{display:flex;gap:3px;margin-top:5px;align-items:center;
 font-size:10px;color:#5b6779}
-.camAsp button{font-size:10px;padding:3px 2px}
+/* 5 个按钮（关/9:16/4:3/16:9/沉浸）挤在 198 px 里：让按钮均分剩余宽度，
+   不换行、不撑破面板；摆不下就整体等比缩小字，不出现「沉浸」被挤出框 */
+.camAsp>span{flex:none}
+.camAsp button{font-size:10px;padding:3px 0;flex:1 1 0;min-width:0;
+white-space:nowrap}
 .camAsp button.on{background:#185fa5;color:#fff;border-color:#185fa5}
 #aspBox{position:absolute;inset:0;pointer-events:none;z-index:6;display:none}
 #aspFrame{position:absolute;left:0;top:0;z-index:2;
@@ -472,6 +711,8 @@ font-size:15px;padding:0;line-height:1}
 .wpEmpty{font-size:10px;color:#9aa5b4;padding:10px;text-align:center}
 .wpFoot{display:flex;align-items:center;gap:6px;font-size:10px;color:#5b6779;margin-top:2px}
 .wpFoot .chk{font-size:10px;gap:3px}
+.wpFoot select{font:10px system-ui,"Microsoft YaHei",sans-serif;max-width:90px;
+  border:1px solid #cddffb;border-radius:4px;color:#185fa5;background:#fff}
 .wpFoot input[type=range]{flex:1;min-width:0;accent-color:#2681ff}
 .wpFoot input[type=number]{width:54px;font:11px system-ui;border:1px solid #d9e1ec;
 border-radius:4px;padding:2px 4px;text-align:right}
@@ -491,7 +732,12 @@ color:#c9d4e4;border-radius:4px;cursor:pointer}
 /* 字号只由 label() 的行内 font-size（= WP.fs 基准）决定，这里不要再写死 */
 .lbl.wp{font-weight:500;background:rgba(255,255,255,.95);border-width:1.5px;
 box-shadow:0 2px 7px rgba(0,0,0,.18)}
-.lbl.wp.bold{font-weight:800;letter-spacing:.2px}
+.lbl.wp.fmt0{font-weight:500}
+.lbl.wp.fmt1{font-weight:800;letter-spacing:.2px}
+.lbl.wp.fmt2{font-weight:900;letter-spacing:.4px;border-width:2.5px;
+  box-shadow:0 2px 10px rgba(0,0,0,.3)}
+.lbl.wp.fmt3{font-weight:900;letter-spacing:.5px;border-width:3px;
+  box-shadow:0 2px 11px rgba(0,0,0,.32)}
 /* 矮窗口：收紧行距，保证新增的「离地 / 自动 / 落影」仍在首屏 */
 @media (max-height:780px){
 .trkTitle{margin:7px 0 3px;padding-top:6px}
@@ -514,6 +760,21 @@ __PROFILE__
 
 CTRL_HTML = """
 <div class="sep"></div>
+<div class="trkStyle">沙盘边缘（改完自动重载）</div>
+<div class="trkHint">圆角轮廓沿真实地形边界裁切；厚度 0 = 保留原始厚块，&gt;0 = 等厚切片。几何要重建，所以松手后整页刷新一次。</div>
+<div class="trkGrid">
+  <label>圆角</label><input type="range" id="edRad" min="0" max="400" step="10"><span class="val" id="edRadV"></span>
+  <label>厚度</label><input type="range" id="edThk" min="0" max="300" step="10"><span class="val" id="edThkV"></span>
+</div>
+<div class="wpFoot">
+  <label class="chk"><input type="checkbox" id="edOn">启用</label>
+  <label class="chk">配色<select id="edSch">
+    <option value="auto">随图</option><option value="earth">土褐</option>
+    <option value="porc">白瓷</option><option value="rock">岩层</option>
+    <option value="flat">单色</option><option value="mix">混色</option></select></label>
+  <button id="edReset">重置</button>
+</div>
+<div class="sep"></div>
 <label class="chk"><input type="checkbox" id="showTrk" checked>显示徒步轨迹</label>
 <label class="chk"><input type="checkbox" id="gpsMode">用 KML 记录高程</label>
 <label class="chk"><input type="checkbox" id="showEnds" checked>起终点标记</label>
@@ -531,7 +792,9 @@ CTRL_HTML = """
 <div class="wpList" id="wpList"></div>
 <div class="wpFoot">
   <label class="chk"><input type="checkbox" id="wpLbl" checked>名称标签</label>
-  <label class="chk" title="标签文字加粗，远看或压缩后更清楚"><input type="checkbox" id="wpBold">加粗</label>
+  <label class="chk" title="缩成小窗后仍看得清：深底白字对比最高">字体<select id="wpFmt">
+    <option value="0">标准</option><option value="1">加粗</option>
+    <option value="2">深底白字</option><option value="3">黑底彩字</option></select></label>
   <input type="range" id="wpSize" min="4" max="30" step="1" value="12">
   <span id="wpSizeVal">12 m</span>
 </div>
@@ -555,6 +818,7 @@ CTRL_HTML = """
 <div class="wpBtns"><button id="wpEven" title="按 1/4、1/2、3/4 里程各加一个点">等分 3 点</button>
   <button id="wpGeo" title="导出含经纬度/里程/高程的 GeoJSON">导出 JSON</button>
   <button id="wpClear">清空</button>
+  <button id="wpRestore" title="找回上一次被清空/被参数串覆盖的途径点">恢复上次</button>
   <button id="pipSim" title="按成片小窗的比例预览（3D 只占 1/3–1/2 宽），确认真实字号还看不看得清">小窗</button></div>
 """
 
@@ -593,15 +857,15 @@ CAM_HTML = """
 </div>
 <div class="camMini" id="growSpdV" style="line-height:1.3;margin:-2px 0 3px"></div>
 <div class="camPlayBar">
-  <button id="camPlayBtn" title="按分镜时间轴 1× 实时播放镜头预览（只在页面预览，不出帧）">▶ 播放预览</button>
+  <button id="camPlayBtn" title="按时间轴 1× 实时播放（只在页面预览，不出帧）：有分镜就跟分镜运镜，没分镜镜头停在当前视角、只播轨迹生长">▶ 播放预览</button>
   <label class="chk" title="播到结尾自动回到开头继续播"><input type="checkbox" id="camLoop">循环</label>
 </div>
 <div class="camAsp"><span>画幅</span>
   <button data-a="0" class="on">关</button><button data-a="916">9:16</button>
-  <button data-a="169">16:9</button>
+  <button data-a="43">4:3</button><button data-a="169">16:9</button>
   <button id="aspSolo" title="收起两侧面板，取景框用满窗口；再点一次恢复">沉浸</button></div>
 <div id="camBody" class="hide">
-<div class="camHint">「记到」填秒数（超出总时长自动延长）→ 调好画面 → 记录当前画面；播放只预览、不出帧</div>
+<div class="camHint">「记到」填秒数（超出总时长自动延长）→ 调好画面 → 记录当前画面；播放只预览、不出帧；没有分镜时镜头固定，只播轨迹生长</div>
 <div class="camGrid">
   <label>方位</label><input type="range" id="camAz" min="0" max="360" step="1"><span class="val" id="camAzV"></span>
   <label>俯角</label><input type="range" id="camEl" min="0" max="89" step="0.5"><span class="val" id="camElV"></span>
@@ -699,7 +963,16 @@ try{
   }
 }catch(e){}
 function expSaveCfg(){try{localStorage.setItem(EKEY,JSON.stringify(EXP));}catch(e){}}
-function expAr(){return ASP==='916'?9/16:(ASP==='169'?16/9:innerWidth/Math.max(1,innerHeight));}
+/* 画幅 → [宽,高] 比例分子分母。四种：关（自由=窗口）/ 9:16 / 4:3 / 16:9。
+   集中在这里，预览取景框、相机 aspect、导出尺寸、取景距离拟合全走同一份，
+   加画幅只改这张表，不用满页面找 if。 */
+function aspWH(){
+  return ASP==='916'?[9,16]:(ASP==='43'?[4,3]:(ASP==='169'?[16,9]:null));
+}
+function aspName(){
+  return ASP==='916'?'9:16':(ASP==='43'?'4:3':(ASP==='169'?'16:9':'窗口比例'));
+}
+function expAr(){const a=aspWH();return a?a[0]/a[1]:innerWidth/Math.max(1,innerHeight);}
 function expSize(){
   const ar=expAr(), s=EXP.res;
   let W,H;
@@ -745,6 +1018,9 @@ function expLabelStyles(){
     m.set(o,{text:o.el.textContent||'',color:cs.color||'#9d3412',
       border:cs.borderTopColor||'#ff8a63',
       bold:(parseInt(cs.fontWeight,10)||400)>=600,
+      fmt:(function(){const cs0=o.el.className.split(' ');
+        for(let k=0;k<4;k++)if(cs0.indexOf('fmt'+k)>=0)return k;return 0;})(),
+      bg:cs.backgroundColor||'rgba(255,255,255,.93)',
       fs:WP.fs,
       bw:parseFloat(cs.borderTopWidth)||1});
   }
@@ -797,12 +1073,14 @@ function expDrawLabels(ctx,W,H,scl,lstyle){
     const left=x-bw/2, top=y-bh;
     ctx.save();
     ctx.shadowColor='rgba(0,0,0,.12)';ctx.shadowBlur=4*scl;ctx.shadowOffsetY=scl;
-    ctx.fillStyle='rgba(255,255,255,.93)';
+    ctx.fillStyle=st.bg||'rgba(255,255,255,.93)';
     expRoundRect(ctx,left,top,bw,bh,4*scl);ctx.fill();
     ctx.restore();
     ctx.strokeStyle=st.border;ctx.lineWidth=Math.max(1,st.bw*scl);
     expRoundRect(ctx,left,top,bw,bh,4*scl);ctx.stroke();
     ctx.fillStyle=st.color;
+    if(st.fmt===3){ctx.strokeStyle='rgba(255,255,255,.9)';ctx.lineWidth=Math.max(1,2*scl);
+      ctx.strokeText(st.text,x,top+bh/2);}  /* 黑底彩字：浅描边让细笔画缩完还在 */
     ctx.fillText(st.text,x,top+bh/2);
   }
 }
@@ -1047,6 +1325,19 @@ const CUNIT={az:'°',el:'°',r:'m',tx:'m',ty:'m',tz:'m',fov:'°'};
 const CAMFIELDS=['az','el','r','tx','ty','tz','fov'];
 /* az 可以累积到 0–360 之外（相邻帧差 >180° 时用它控制转向，机位不变），显示时归一化 */
 const azN=a=>{const v=(((+a)%360)+360)%360;return Math.abs(v-360)<0.05?0:v;};
+/* 把 b 折算到离 a 最近的等价角（±360 的整数倍）：跨 0° 的两帧走近路，
+   不会再出现 350°→10° 却反向转 340° 的情况。d 落进 (-180,180]，|d|=180 时取 −180。 */
+function azFold(a,b){
+  if(!isFinite(a)||!isFinite(b))return b;
+  const d=b-a;return a+((((d%360)+540)%360)-180);
+}
+/* 方位文字：0–360 之外的值补一句圈数，别把 420° 显示成 60°（看起来像「过了 0° 还在转」） */
+function azTxt(a){
+  const r=Math.round(+a||0), k=Math.trunc(r/360);
+  return k?(r+'° ('+(k>0?'+':'')+k+'圈)'):(azN(r).toFixed(0)+'°');
+}
+/* 程序设机位时置 true，挡住 controls 的 change 回写（否则播放/导出会和 CAM 打架） */
+var CAM_SYNC_LOCK=false;
 function camSmooth(x){return x*x*(3-2*x);}
 function camLerp(a,b,f){return a+(b-a)*f;}
 function shotAt(shots,t){
@@ -1060,7 +1351,14 @@ function shotAt(shots,t){
      手调分镜不带 sm，仍走缓入缓出。 */
   const f=A.sm===0?raw:camSmooth(raw);
   const o={};
-  for(const key of CAMFIELDS)o[key]=camLerp(A[key],B[key],f);
+  for(const key of CAMFIELDS){
+    /* 方位单独处理：把 B 折算到离 A 最近的等价角（跨 0° 不再倒退一整圈）。
+       打了 abs:1 的分镜是刻意整圈（模板写成 420 / 500 这种连续值），原样走。 */
+    if(key==='az'){
+      const b=(A.abs||B.abs)?B.az:azFold(A.az,B.az);
+      o.az=camLerp(A.az,b,f);
+    }else o[key]=camLerp(A[key],B[key],f);
+  }
   return o;
 }
 function applyCam(c){
@@ -1076,8 +1374,12 @@ function applyCam(c){
   controls.target.copy(t);
   camera.lookAt(t);
   const damp=controls.enableDamping;
-  controls.enableDamping=false;controls.update();controls.enableDamping=damp;
-  camera.updateMatrixWorld();
+  /* 程序设机位期间锁住 change 回写，否则播放/导出每帧都会把 CAM 覆盖成插值中间值 */
+  CAM_SYNC_LOCK=true;
+  try{
+    controls.enableDamping=false;controls.update();controls.enableDamping=damp;
+    camera.updateMatrixWorld();
+  }finally{CAM_SYNC_LOCK=false;}
 }
 function readCam(){
   const d=new THREE.Vector3().subVectors(camera.position,controls.target);
@@ -1103,16 +1405,21 @@ function unpackCam(s){
   const o={};CAMFIELDS.forEach((k,i)=>o[k]=a[i]);return o;
 }
 function packShots(list){
+  /* 第 9 段 = abs 标记（刻意整圈）。老串只有 8 段，解析时当「不带标记」，向后兼容 */
   return list.map(s=>[(+s.t).toFixed(2)]
-    .concat(CAMFIELDS.map(k=>(+s[k]).toFixed(1))).join('_')).join('~');
+    .concat(CAMFIELDS.map(k=>(+s[k]).toFixed(1)))
+    .concat(s.abs?['1']:[]).join('_')).join('~');
 }
 function unpackShots(s){
   const out=[];
   for(const part of String(s||'').split('~')){
     if(!part)continue;
     const a=part.split('_').map(Number);
-    if(a.length!==8||a.some(v=>!isFinite(v)))continue;
-    const o={t:a[0]};CAMFIELDS.forEach((k,i)=>o[k]=a[i+1]);out.push(o);
+    if(a.length!==8&&a.length!==9)continue;
+    if(a.some(v=>!isFinite(v)))continue;
+    const o={t:a[0]};CAMFIELDS.forEach((k,i)=>o[k]=a[i+1]);
+    if(a.length===9&&a[8]===1)o.abs=1;
+    out.push(o);
   }
   out.sort((x,y)=>x.t-y.t);
   return out;
@@ -1126,7 +1433,7 @@ try{
     if(Array.isArray(sv.shots))SHOTS=sv.shots.filter(
       o=>o&&isFinite(+o.t)&&CAMFIELDS.every(k=>isFinite(+o[k])));
     if(isFinite(+sv.dur))DUR=Math.min(600,Math.max(3,+sv.dur));
-    if(['0','916','169'].indexOf(sv.asp)>=0)ASP=sv.asp;
+    if(['0','916','43','169'].indexOf(sv.asp)>=0)ASP=sv.asp;
     if(typeof sv.collapsed==='boolean')COLLAPSED=sv.collapsed;
   }
 }catch(e){}
@@ -1134,7 +1441,7 @@ if(QP.has('cam')){const c=unpackCam(QP.get('cam'));if(c)CAM=c;}
 if(QP.has('shots'))SHOTS=unpackShots(QP.get('shots'));
 if(QP.has('dur')){const n=parseFloat(QP.get('dur'));
   if(isFinite(n))DUR=Math.min(600,Math.max(3,n));}
-if(QP.has('asp')&&['0','916','169'].indexOf(QP.get('asp'))>=0)ASP=QP.get('asp');
+if(QP.has('asp')&&['0','916','43','169'].indexOf(QP.get('asp'))>=0)ASP=QP.get('asp');
 /* 垂直夸张 ex=（0.5–4）与起终点开关 ends=0/1 也进参数串，
    保证逐帧渲染出来的坡度和页面上一模一样 */
 if(QP.has('ex')){
@@ -1165,6 +1472,14 @@ const CAMROWS=[['camAz','az'],['camEl','el'],['camR','r'],['camTx','tx'],
 function camValues(){
   for(const [id,k] of CAMROWS)el(id+'V').textContent=(+CAM[k]).toFixed(0)+CUNIT[k];
 }
+/* 把屏幕上的真实机位写回面板：只刷数值与 CAM，不动相机、不落盘。
+   拖播放头 / 跳帧 / 套模板之后调用，滑块起点与画面一致，再拖不会「跳一下」 */
+function syncCamFromView(){
+  if(TOP||window.__frameMode)return;
+  CAM=Object.assign({},CAM,readCam());
+  for(const [id,k] of CAMROWS)el(id).value=CAM[k];
+  camValues();
+}
 /* 画幅裁切：切 9:16 / 16:9 时不能只画个虚框 —— 原来相机仍是窗口比例，
    框里看到的是 16:9 取景被遮掉两侧，模型就「超出屏幕」，而导出又是真 9:16，预览与成片对不上。
    现在把渲染视口也收进框内、camera.aspect 同步，框内像素 = 导出的那一帧。 */
@@ -1176,12 +1491,20 @@ const VIEW={l:0,r:innerWidth};
 function panelInsets(){
   const lp=document.querySelector('.panel.info'), rp=document.querySelector('.panel.ctrl');
   const lr=lp?lp.getBoundingClientRect():null, rr=rp?rp.getBoundingClientRect():null;
-  return {L:(lr&&lr.width>0)?Math.max(0,Math.min(innerWidth,lr.right)):0,
-          R:(rr&&rr.width>0)?Math.max(0,Math.min(innerWidth,innerWidth-rr.left)):0};
+  /* 面板收起走 transform 过渡：中途 rect 可能只移出一半（right≈227 仍算「在屏内」），
+     applyAspect 的 260ms 定时器就踩在这个中间帧上，R 被算成 1600 → VIEW 夹成 120 px，
+     标签全被「压边」隐藏。以 hideL/hideR 类为准最可靠，动画期间也直接当 0。 */
+  const hidL=document.body.classList.contains('hideL');
+  const hidR=document.body.classList.contains('hideR');
+  const lin=!hidL&&lr&&lr.width>0&&lr.right>0&&lr.left<innerWidth;
+  const rin=!hidR&&rr&&rr.width>0&&rr.left<innerWidth&&rr.right>0;
+  return {L:lin?Math.max(0,Math.min(innerWidth,lr.right)):0,
+          R:rin?Math.max(0,Math.min(innerWidth,innerWidth-rr.left)):0};
 }
 function applyAspect(){
   const box=el('aspBox'), frame=el('aspFrame');
-  if((ASP!=='169'&&ASP!=='916')||window.__frameMode){
+  const awh=aspWH();
+  if(!awh||window.__frameMode){
     /* 自由比例 / 视频逐帧页：整窗渲染（视频页窗口本身就是成片尺寸，再裁一圈会带黑边） */
     box.style.display='none';
     CUTF=null;
@@ -1195,7 +1518,7 @@ function applyAspect(){
     return;
   }
   box.style.display='block';
-  const aw=ASP==='916'?9:16, ah=ASP==='916'?16:9;
+  const aw=awh[0], ah=awh[1];
   /* 可用区域扣掉两侧面板实际占的宽度：框不被面板盖住，框内就是成片画面。
      面板收起时 rect 跑到屏幕外，L/R 自动变 0，框跟着放大。 */
   const piA=panelInsets(), L=piA.L, R=piA.R;
@@ -1230,13 +1553,24 @@ function applyAspect(){
 }
 function previewAt(t,keepCam){
   const s=shotAt(SHOTS,t);
+  /* 没有分镜时镜头不动，读数说明「固定视角」，免得以为播放坏了 */
   el('camPlayV').textContent = s
-    ? '播放头 '+(+t).toFixed(2)+' s · az '+azN(s.az).toFixed(0)+'° el '+s.el.toFixed(0)+'° r '+s.r.toFixed(0)+' m'
-    : '播放头 '+(+t).toFixed(2)+' s · 无关键帧';
+    ? '播放头 '+(+t).toFixed(2)+' s · az '+azTxt(s.az)+' el '+s.el.toFixed(0)+'° r '+s.r.toFixed(0)+' m'
+    : '播放头 '+(+t).toFixed(2)+' s · 固定视角（未设分镜，镜头不动）';
   if(s&&!TOP&&!keepCam)applyCam(s);   /* keepCam：只刷文字，不抢用户刚拖好的视角 */
 }
 /* ---------- 预览轴播放：只推进页面镜头，不产生任何帧/视频 ---------- */
 let PLAYING=false, PLAY_T0=0, PLAY_BASE=0, PLAY_RAF=0;
+/* 拖画布 / 滚轮 / 自动旋转：持续把真实方位回写到面板，
+   解决「画面还在转、面板度数不动」。播放 / 导出 / 逐帧渲染时跳过；
+   applyCam 自己触发的 change 由 CAM_SYNC_LOCK 挡掉 */
+controls.addEventListener('change',function(){
+  if(CAM_SYNC_LOCK||PLAYING||window.__exporting||window.__frameMode)return;
+  CAM=Object.assign({},CAM,readCam());
+  camValues();
+  clearTimeout(window.__camSaveT);
+  window.__camSaveT=setTimeout(saveCam,700);    /* 拖完再落盘，别每帧写 localStorage */
+});
 let REC_FLASH=0, REC_FLASH_TXT='✓ 已记录';
 function recUi(){
   const e=el('camRecT');
@@ -1280,23 +1614,35 @@ function togglePlay(){
   if(PLAYING){stopPlay();return;}
   if(window.__frameMode)return;              /* video.html 逐帧模式不启用播放 */
   if(TOP){el('camPlayV').textContent='正俯视模式：播放预览暂不生效';return;}
-  if(SHOTS.length<2){el('camPlayV').textContent='暂无分镜：先点「环绕推近」或「默认分镜」';return;}
+  /* 没有关键帧也能播：镜头就停在当前画面不动，只让轨迹按时间轴长出来
+     （配字幕时长、看生长节奏用）。只有 1 帧时同理当固定机位，不做插值。 */
+  const fixed=SHOTS.length<2;
+  let saidGrow=false;
+  if(fixed&&!GRW.on){
+    /* 生长没开的话「播 10 秒」屏幕上什么都不会变，看起来像坏了：自动勾上并说一声 */
+    GRW.on=true;saveGrow();saveStyle();
+    el('growOn').checked=true;
+    syncGrowUI();syncGrow();
+    saidGrow=true;
+  }
   if(el('autoRot')&&el('autoRot').checked){el('autoRot').checked=false;controls.autoRotate=false;}
   if(PLAY>=DUR-0.01)PLAY=0;                /* 播完再点，从头重播 */
   clearFlash();
   PLAY_BASE=PLAY;PLAY_T0=0;PLAYING=true;playUi();
+  if(saidGrow)flashRec('已打开「轨迹生长」，固定机位看轨迹长出');
   PLAY_RAF=requestAnimationFrame(tickPlay);
 }
 el('camPlayBtn').onclick=togglePlay;
 el('camPlayBtn2').onclick=togglePlay;
 function renderShotList(){
   const box=el('camList');
-  if(!SHOTS.length){box.innerHTML='<div class="wpEmpty">无关键帧 · 调好画面点「记录当前画面」，或用「环绕推近」</div>';return;}
+  if(!SHOTS.length){box.innerHTML='<div class="wpEmpty">无关键帧 · 调好画面点「记录当前画面」，或用「环绕推近」；' +
+    '不记录也能直接播放——镜头就停在当前视角，只播轨迹生长</div>';return;}
   box.innerHTML=SHOTS.map((s,i)=>
     '<div class="camRow"><input type="number" class="camT" data-i="'+i+
     '" min="0" max="600" step="0.05" value="'+(+s.t).toFixed(2)+
-    '"><span class="camGo" data-i="'+i+'" title="跳到这一帧预览">az '+azN(s.az).toFixed(0)+
-    '° el '+s.el.toFixed(0)+'° r '+s.r.toFixed(0)+
+    '"><span class="camGo" data-i="'+i+'" title="跳到这一帧预览">az '+azTxt(s.az)+
+    ' el '+s.el.toFixed(0)+'° r '+s.r.toFixed(0)+
     '</span><button class="camOvr" data-i="'+i+'" title="用当前画面覆盖这一帧">↻</button>'+
     '<button class="camDel" data-i="'+i+'" title="删除">×</button></div>').join('');
   box.querySelectorAll('.camT').forEach(inp=>inp.onchange=e=>{
@@ -1311,7 +1657,7 @@ function renderShotList(){
     const s=SHOTS[+e.target.dataset.i];if(!s)return;
     if(PLAYING)stopPlay();
     clearFlash();
-    PLAY=+s.t;el('camPlay').value=PLAY;previewAt(PLAY);playUi();});
+    PLAY=+s.t;el('camPlay').value=PLAY;previewAt(PLAY);syncCamFromView();playUi();});
   box.querySelectorAll('.camOvr').forEach(b=>b.onclick=e=>{
     const i=+e.target.dataset.i;if(!SHOTS[i])return;
     const c=readCam();CAM=c;SHOTS[i]=Object.assign({t:SHOTS[i].t},c);
@@ -1353,7 +1699,9 @@ el('camOrbit').onclick=()=>{
       el:+(34+16*f).toFixed(1),r:+(base.r*1.05-base.r*0.42*f).toFixed(1),
       tx:0,ty:130,tz:0,fov:58});
   }
-  SHOTS=arr;PLAY=0;syncCamUI();previewAt(0);
+  /* 120°→420° 是刻意绕整圈：整条打 abs:1，插值原样走，别被最短路径折成来回 */
+  SHOTS=arr.map(function(o){return Object.assign({abs:1},o);});
+  PLAY=0;syncCamUI();previewAt(0);syncCamFromView();
 };
 /* ---------- 运镜模板：由轨迹 / 途径点自动生成分镜 ---------- */
 function camAtPos(pos,tgt,fov){
@@ -1365,10 +1713,10 @@ function camAtPos(pos,tgt,fov){
           fov:fov||58};
 }
 /* 取景比例：必须和「画幅」一致，不能用窗口比例。
-   画幅选 9:16 / 16:9 时预览框与导出的 camera.aspect 都是 9/16 或 16/9，
+   画幅选 9:16 / 4:3 / 16:9 时预览框与导出的 camera.aspect 都是对应比例，
    若这里按窗口比例求距离，竖屏导出就会横向出画（反之横屏留白）。 */
 function fitAr(){
-  return ASP==='916'?9/16:(ASP==='169'?16/9:innerWidth/Math.max(1,innerHeight));
+  return expAr();
 }
 /* 二分求「刚好装下」的机位距离：把给定点集投影到临时相机，全部落进 margin 内 */
 function fitR(o){
@@ -1495,10 +1843,13 @@ function normOverview(){
 function useShots(arr,tip){
   /* 模板生成的帧一律标 sm:0（线性插值）：帧距 0.8–2.5 s，靠插值本身就连得上，
      不需要每段再缓入缓出；手调/记录的分镜不带 sm，保持原来的电影感停顿。 */
-  SHOTS=arr.map(function(o){return Object.assign({sm:0},o);})
+  /* 只要有一帧 az 落在 0–360 之外，就说明这条序列是「刻意连续绕圈」（40→400、300→502 这类），
+     整条打 abs:1，插值原样走；否则每帧 az 都是归一化值，一律按最短路径折 */
+  const absSpin=arr.some(function(o){const a=+o.az;return a<0||a>=360;});
+  SHOTS=arr.map(function(o){return Object.assign({sm:0},absSpin?{abs:1}:{},o);})
            .sort(function(a,b){return a.t-b.t;});
   DUR=+SHOTS[SHOTS.length-1].t.toFixed(2);
-  PLAY=0; syncCamUI(); previewAt(0);
+  PLAY=0; syncCamUI(); previewAt(0); syncCamFromView();
   flashRec(tip);
 }
 function followShots(o){
@@ -1763,7 +2114,7 @@ el('camDur').onchange=e=>{
 el('camPlay').oninput=e=>{
   if(PLAYING)stopPlay();                    /* 手动拖播放头 = 暂停并接管 */
   clearFlash();
-  PLAY=+e.target.value;previewAt(PLAY);playUi();
+  PLAY=+e.target.value;previewAt(PLAY);syncCamFromView();playUi();
 };
 document.querySelectorAll('.camAsp button').forEach(b=>b.onclick=()=>{
   /* 切换前先量一次「旧画幅下的全局距离」：用它判断当前机位/分镜是中远景还是特写。
@@ -1786,7 +2137,7 @@ document.querySelectorAll('.camAsp button').forEach(b=>b.onclick=()=>{
   syncCamUI();
   if(SHOTS.length)previewAt(PLAY);
   else{if(!TOP)applyCam(CAM);}
-  if(touched)flashRec('分镜已按 '+(ASP==='916'?'9:16':(ASP==='169'?'16:9':'窗口比例'))+' 重算远景距离');
+  if(touched)flashRec('分镜已按 '+aspName()+' 重算远景距离');
 });
 window.addEventListener('resize',applyAspect);
 
@@ -1948,15 +2299,32 @@ function wpUnpack(s){
   }
   return out;
 }
-function saveWP(){try{localStorage.setItem(WKEY,JSON.stringify(Object.assign({},WP,
-  {lauto:LBL.auto,lk:LBL.kMax,ln:LBL.near,
-   ld0:LBL.d0,ld1:LBL.d1,lblv:3})));}catch(e){}}
+const WBAK='terrain_hd_waypoints_bak';
+function saveWP(){try{
+  /* 落盘前先看一眼旧值：只要旧值点数不少于当前，就留作「恢复上次」的底稿，
+     防止误清空 / 试用参数串把用户手加的途径点永久冲掉。 */
+  const prev=localStorage.getItem(WKEY);
+  if(prev){
+    let pv=null;try{pv=JSON.parse(prev);}catch(e){}
+    if(pv&&Array.isArray(pv.list)&&pv.list.length){
+      let bk=null;try{bk=JSON.parse(localStorage.getItem(WBAK)||'null');}catch(e){}
+      if(!bk||!Array.isArray(bk.list)||bk.list.length<=pv.list.length){
+        localStorage.setItem(WBAK,prev);
+        const rb=el('wpRestore'); if(rb)rb.hidden=false;   /* 一有备份就把入口露出来 */
+      }
+    }
+  }
+  localStorage.setItem(WKEY,JSON.stringify(Object.assign({},WP,
+    {lauto:LBL.auto,lk:LBL.kMax,ln:LBL.near,
+     ld0:LBL.d0,ld1:LBL.d1,lblv:3})));
+}catch(e){}}
 /* 标签字号联动：全览 = 基准字号，镜头推近按距离放大（只放大最近的 near 个）。
    ref 是「全览相机距离」，按模型对角线取，切画幅/换分辨率都不会变。 */
 /* near=1：只给离镜头最近的那一个吃满放大；d0/d1：放大起止距离（m）。
    d0 及更远 = 基准字号，d1 及更近 = 上限，中间 smoothstep 过渡。 */
 const LBL={auto:true,kMax:3,near:1,d0:800,d1:420};
-const WP = {size:WDEF.size, fs:WDEF.fs, label:WDEF.label, occ:false, bold:false, show:true, list:[]};
+/* fmt：0 标准 / 1 加粗 / 2 深底白字 / 3 黑底彩字；默认 2，缩成小窗仍能读清 */
+const WP = {size:WDEF.size, fs:WDEF.fs, label:WDEF.label, occ:false, fmt:2, bold:false, show:true, list:[]};
 try{
   const sw=JSON.parse(localStorage.getItem(WKEY)||'null');
   if(sw && Array.isArray(sw.list)){
@@ -1967,7 +2335,9 @@ try{
     if(+sw.lblv>=2 && isFinite(+sw.fs))WP.fs=Math.min(48,Math.max(9,+sw.fs));
     if(typeof sw.label==='boolean')WP.label=sw.label;
     if(typeof sw.occ==='boolean')WP.occ=sw.occ;
-    if(typeof sw.bold==='boolean')WP.bold=sw.bold;
+    if(isFinite(+sw.fmt))WP.fmt=Math.min(3,Math.max(0,Math.round(+sw.fmt)));
+    else if(typeof sw.bold==='boolean'&&sw.bold)WP.fmt=1;   /* 老「加粗」存档迁移 */
+    WP.bold=WP.fmt>0;
     if(typeof sw.show==='boolean')WP.show=sw.show;
     if(+sw.lblv>=2){
       if(typeof sw.lauto==='boolean')LBL.auto=sw.lauto;
@@ -1982,15 +2352,21 @@ try{
     }
   }
 }catch(e){}
+/* 只有 wp= 真有内容时才覆盖浏览器记忆：以前空串也会清空，
+   而自检脚本撞用 ?wp= 参数时就把用户手加的途径点冲掉了。清空请用 wpclear=1。 */
+if(QP.has('wp') && String(QP.get('wp')||'').trim()!=='')WP.list=wpUnpack(QP.get('wp'));
+if(QP.get('wpclear')==='1')WP.list=[];
 if(QP.has('wp')){
-  WP.list=wpUnpack(QP.get('wp'));       /* 空串=明确没有途径点，覆盖浏览器记忆 */
   if(QP.has('wpsz')){const n=parseFloat(QP.get('wpsz'));
     if(isFinite(n))WP.size=Math.min(30,Math.max(4,n));}
   if(QP.has('wpfs')){const n=parseFloat(QP.get('wpfs'));
     if(isFinite(n))WP.fs=Math.min(48,Math.max(9,n));}
   if(QP.has('wplbl'))WP.label=QP.get('wplbl')!=='0';
   if(QP.has('wpocc'))WP.occ=QP.get('wpocc')!=='0';
-  if(QP.has('wpb'))WP.bold=QP.get('wpb')!=='0';
+  if(QP.has('wpf')){const n=parseFloat(QP.get('wpf'));
+    if(isFinite(n))WP.fmt=Math.min(3,Math.max(0,Math.round(n)));}
+  else if(QP.has('wpb'))WP.fmt=QP.get('wpb')!=='0'?1:0;  /* 老参数串兼容 */
+  WP.bold=WP.fmt>0;
 }
 if(QP.has('wpshow'))WP.show=QP.get('wpshow')!=='0'&&QP.get('wpshow')!=='false';
 /* lblk：近景放大上限，0 = 关闭联动；lbln：只放大最近的 N 个 */
@@ -2106,13 +2482,14 @@ function styleParams(){
        +'&lblk='+(LBL.auto?LBL.kMax:0)+'&lbln='+LBL.near
        +'&lbld0='+LBL.d0+'&lbld1='+LBL.d1
        +'&wpshow='+(WP.show?'1':'0')
-       +(WP.label?'':'&wplbl=0')+(WP.occ?'&wpocc=1':'')+(WP.bold?'&wpb=1':'')
+       +(WP.label?'':'&wplbl=0')+(WP.occ?'&wpocc=1':'')+'&wpf='+WP.fmt+(WP.fmt>0?'&wpb=1':'')
        +'&cam='+packCam(CAM)+'&shots='+packShots(SHOTS)
        +'&dur='+DUR+'&asp='+ASP
        +'&ex='+(+group.scale.y).toFixed(1)
        +'&ends='+(el('showEnds').checked?1:0)
        +'&mk='+(el('showMk').checked?1:0)
-       +'&grow='+(GRW.on?1:0)+'&grows='+GRW.s+'&growd='+GRW.d;
+       +'&grow='+(GRW.on?1:0)+'&grows='+GRW.s+'&growd='+GRW.d
+       +((typeof __edgeQS==='function')?'&'+__edgeQS():'');
 }
 function saveStyle(){
   try{localStorage.setItem(SKEY,JSON.stringify(TS));}catch(e){}
@@ -2167,6 +2544,8 @@ document.getElementById('profile').innerHTML = TK.profile;
 
 const trackGroup = new THREE.Group();
 group.add(trackGroup);                 // 与地形共用 group.scale.y（垂直夸张）
+/* tk=0：整层轨迹隐藏。trkop 有 0.2 下限压不到全透明，做静帧/边缘对比图用这个 */
+if(QP.get('tk')==='0')trackGroup.visible=false;
 const labels = [];
 /* ---------- 途径点：按累计里程定位，渲染 3D 标记 + 可避让的名称标签 ---------- */
 const TRKP=[]; let TRKLEN=0;
@@ -2208,7 +2587,7 @@ function renderWP(){
   el('lblD0').value=LBL.d0; el('lblD1').value=LBL.d1;
   el('wpLbl').checked=WP.label;
   el('wpOcc').checked=WP.occ;
-  el('wpBold').checked=WP.bold;
+  el('wpFmt').value=WP.fmt;
   el('wpShow').checked=WP.show;
   el('wpKm').max=(TRKLEN/1000).toFixed(2);
   saveWP(); saveStyle();
@@ -2246,10 +2625,11 @@ function buildWaypoints(){
     ring.rotation.x=-Math.PI/2;ring.position.set(p[0],y+2,p[3]);
     ring.renderOrder=12;trackGroup.add(ring);WPMESH.push({m:ring,t:growT(o.t)});
     const d=label(o.name||('P'+(i+1)),p[0],y+WP.size*2.7,p[3],'wp',growT(o.t));
+    d.dataset.color='#'+o.color;
     d.style.borderColor='#'+o.color;d.style.color='#'+o.color;
-    if(WP.bold)d.classList.add('bold');
     labels[labels.length-1].kind='wp';
   });
+  applyWPFmt();
 }
 el('wpAddKm').onclick=function(){
   const km=parseFloat(el('wpKm').value);
@@ -2293,14 +2673,21 @@ el('wpShow').onchange=function(e){
 el('wpLbl').onchange=function(e){WP.label=e.target.checked;saveWP();saveStyle();buildTrack();};
 /* 标签透视开关：关掉后被山体挡住的标签直接不画（滑杆拖动时也立即生效） */
 el('wpOcc').onchange=function(e){WP.occ=e.target.checked;saveWP();saveStyle();updateLabels();};
-/* 加粗只改 class，不重建球和杆，拖动观察时不会闪 */
-function applyWPBold(){
+/* 字体格式只改 class / 颜色，不重建球和杆，拖动观察时不会闪 */
+function applyWPFmt(){
   document.querySelectorAll('.lbl.wp').forEach(function(e){
-    e.classList.toggle('bold',WP.bold);});
+    e.classList.remove('fmt0','fmt1','fmt2','fmt3');
+    e.classList.add('fmt'+WP.fmt);
+    const c=e.dataset.color||'#ff4d1a';
+    e.style.borderColor=c;
+    if(WP.fmt===2){e.style.color='#fff';e.style.background='rgba(17,24,36,.94)';}
+    else if(WP.fmt===3){e.style.color=c;e.style.background='rgba(0,0,0,.92)';}
+    else{e.style.color=c;e.style.background='';}
+  });
 }
-el('wpBold').onchange=function(e){
-  WP.bold=e.target.checked;saveWP();saveStyle();applyWPBold();
-  if(WP.bold)updateLabels();          /* 变宽后重新排一遍避让 */};
+el('wpFmt').onchange=function(e){
+  WP.fmt=+e.target.value; WP.bold=WP.fmt>0;
+  saveWP();saveStyle();applyWPFmt();updateLabels();  /* 盒子变宽后重排避让 */};
 el('wpSize').oninput=function(e){
   WP.size=+e.target.value;el('wpSizeVal').textContent=WP.size+' m';
   saveWP();saveStyle();buildTrack();};
@@ -2372,7 +2759,12 @@ window.__lblProbe=function(){
       text:(o.el.textContent||'').slice(0,12)});
   }
   return {auto:LBL.auto,kMax:LBL.kMax,base:WP.fs,dist:+d.toFixed(0),
-    near:LBL.near,d0:LBL.d0,d1:LBL.d1,k:+lblKGlob().toFixed(2),shown:shown};
+    near:LBL.near,d0:LBL.d0,d1:LBL.d1,k:+lblKGlob().toFixed(2),shown:shown,
+    view:[VIEW.l,VIEW.r],ins:panelInsets(),rect:(function(){const l=document.querySelector('.panel.info'),r=document.querySelector('.panel.ctrl');const f=e=>e?[Math.round(e.getBoundingClientRect().left),Math.round(e.getBoundingClientRect().right),Math.round(e.getBoundingClientRect().width)]:null;return [f(l),f(r)];})(),all:labels.map(function(o){
+      const v=o.p.clone();v.y*=group.scale.y;v.project(camera);
+      return {t:(o.el.textContent||'').slice(0,8),kind:o.kind||'mk',
+        sx:Math.round((v.x*.5+.5)*innerWidth),sy:Math.round((-v.y*.5+.5)*innerHeight),
+        z:+v.z.toFixed(2),d:o.el.style.display};})};
 };
 /* 自检：按导出分辨率出一张「含 canvas 标签」的静帧（dataURL）。
    和 expRun 走同一个 expDrawLabels，用来确认成片里字号/避让与网页一致 */
@@ -2392,7 +2784,23 @@ window.__expStill=function(t){
   return cv.toDataURL('image/png');
 };
 el('wpClear').onclick=function(){
-  WP.list=[];renderWP();buildTrack();el('wpHint').textContent='已清空，可重新添加';};
+  if(WP.list.length && !confirm('清空这 '+WP.list.length+' 个途径点？清空前会自动留一份备份，可用「恢复上次」找回。'))return;
+  WP.list=[];saveWP();renderWP();buildTrack();
+  el('wpHint').textContent='已清空，可用「恢复上次」找回';};
+el('wpRestore').onclick=function(){
+  let bk=null;try{bk=JSON.parse(localStorage.getItem(WBAK)||'null');}catch(e){}
+  if(!bk||!Array.isArray(bk.list)||!bk.list.length){
+    el('wpHint').textContent='没有可恢复的备份';return;}
+  WP.list=bk.list.map(cleanWP).filter(Boolean);
+  if(isFinite(+bk.size))WP.size=Math.min(30,Math.max(4,+bk.size));
+  if(isFinite(+bk.fs))WP.fs=Math.min(48,Math.max(9,+bk.fs));
+  if(isFinite(+bk.fmt))WP.fmt=Math.min(3,Math.max(0,Math.round(+bk.fmt)));
+  renderWP();buildTrack();saveWP();applyWPFmt();updateLabels();
+  el('wpHint').textContent='已恢复 '+WP.list.length+' 个途径点';};
+(function(){
+  let bk=null;try{bk=JSON.parse(localStorage.getItem(WBAK)||'null');}catch(e){}
+  if(!bk||!Array.isArray(bk.list)||!bk.list.length){const b=el('wpRestore');if(b)b.hidden=true;}
+})();
 el('wpGeo').onclick=function(){
   const fc={type:'FeatureCollection',features:WP.list.map(function(o,i){
     const s=sampleAt(o.t),p=s.p;
@@ -2686,7 +3094,7 @@ function buildTrack(){
     }
   }
   buildWaypoints();
-  trackGroup.visible=el('showTrk').checked;
+  trackGroup.visible = (QP.get('tk')==='0') ? false : el('showTrk').checked;
 }
 syncStyleUI();
 buildTrack();
@@ -2705,6 +3113,34 @@ el('trkHc').oninput=e=>{TS.hc=cleanHex(e.target.value,TS.hc);styleText();buildTr
 document.querySelectorAll('#trkSw i').forEach(s=>s.onclick=()=>{
   TS.c=cleanHex(s.dataset.c,TS.c);syncStyleUI();buildTrack();});
 el('trkReset').onclick=()=>{for(const k in SDEF)TS[k]=SDEF[k];syncStyleUI();buildTrack();};
+
+/* ---- 沙盘边缘：形状类参数只能重建几何（CLIP/TP/NV 都是模块级常量），
+   所以改完直接「存本地 + 带全量参数重载」，跟「复制参数」走同一条串，不会丢镜头/分镜 ---- */
+(function(){
+  const R=el('edRad'), K=el('edThk'), S=el('edSch'), O=el('edOn'), V1=el('edRadV'), V2=el('edThkV');
+  if(!R||!K||!S||!O)return;
+  const sync=()=>{
+    R.value=EP.rad; K.value=EP.thk; S.value=EP.sch; O.checked=!!EP.on;
+    V1.textContent=EP.rad+' m';
+    V2.textContent=EP.thk>0?EP.thk+' m':'原厚度';
+  };
+  const apply=()=>{
+    EP.rad=+R.value; EP.thk=+K.value; EP.sch=S.value; EP.on=O.checked?1:0;
+    if(typeof __saveEdge==='function')__saveEdge();
+    const keep=[];
+    if(location.search.indexOf('top')>=0)keep.push('top=1');
+    if(el('showTrk')&&!el('showTrk').checked)keep.push('tk=0');
+    location.search='?'+styleParams()+(keep.length?'&'+keep.join('&'):'');
+  };
+  R.onchange=apply; K.onchange=apply; S.onchange=apply; O.onchange=apply;
+  el('edReset').onclick=()=>{
+    EP.on=1; EP.rad=170; EP.thk=0; EP.sch='auto';
+    if(typeof __saveEdge==='function')__saveEdge();
+    location.search='?'+styleParams();
+  };
+  sync();
+})();
+
 el('trkCopy').onclick=()=>{
   el('trkParam').style.display='block';
   el('trkParam').focus();el('trkParam').select();
@@ -2804,6 +3240,13 @@ function lblSizeMap(cand){
 /* 盒子高（CSS：line-height 1.2 + 上下内边距 .18em×2 + 边框）：排版/避让都用它 */
 function lblBoxH(fs){return fs*1.56+2;}
 function updateLabels(){
+  /* 面板收起是 transform 过渡，applyAspect 的 260ms 定时器会踩在中间帧上；
+     每次排标签前按 hideL/hideR 实时取 inset，动画期间也不会把 VIEW 夹成 120px。 */
+  if(!CUTF){
+    const _pi=panelInsets();
+    VIEW.l=Math.min(_pi.L,innerWidth-120);
+    VIEW.r=Math.max(VIEW.l+120,innerWidth-_pi.R);
+  }
   syncGrow();                          /* 轨迹生长：按 PLAY 时刻刷 drawRange */
   if(location.search.indexOf('top')>=0){       // 北朝上正俯视：每帧覆盖 OrbitControls
     controls.enabled=false;
@@ -2940,6 +3383,7 @@ for token in ("const TK = {", "trackGroup", "hiking_track.glb",
               "updateLabels();renderer.render", ".lbl{", "id=\"trkInfo\"",
               "id=\"trkW\"", "window.__trackStyle", "trkCopy", "styleParams()",
               "id=\"wpPick\"", "window.__waypointProbe", "buildWaypoints();",
+              
               "id=\"trkLift\"", "id=\"trkAuto\"", "id=\"trkShadow\"",
               "trklift=", "groundShadow", "function trackY(",
               "id=\"camAz\"", "id=\"camPlay\"", "_aspBox.id=",
@@ -2950,7 +3394,8 @@ for token in ("const TK = {", "trackGroup", "hiking_track.glb",
               "function applyCam(", "function shotAt(", "function unpackShots(",
               "window.__camProbe", "&shots=", "&cam=",
               "id=\"expVideo\"", "id=\"expRes\"", "window.__exportRun",
-              "if(window.__exporting)return;", "expDrawLabels", "#expMask"):
+              "if(window.__exporting)return;", "expDrawLabels", "#expMask",
+              "id=\"gsh\"", "window.__gshProbe", "function syncShadows("):
     assert token in page, "inject failed: " + token
 
 old = os.path.join(HERE, "index.html")

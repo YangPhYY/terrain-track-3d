@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url';
 const EDGE = 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe';
 const PORT = 11900 + (process.pid % 60);
 const PROFILE = path.join(os.tmpdir(), 'edge_camtpl_' + process.pid);
-const SRV = process.env.SRV || '8771';
+const SRV = process.env.SRV || '8766';
 const ROOT = path.dirname(fileURLToPath(import.meta.url));   /* 脚本所在目录，换区域不用改 */
 
 let STYLE = '';

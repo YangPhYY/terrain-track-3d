@@ -83,13 +83,14 @@ transform-origin:6px 20px}
 font-size:10px;color:#5b6779}
 #compass small{position:absolute;top:-16px;left:0;width:100%;text-align:center;
 font-size:9px;color:#8b96a6}
-/* 插画沙盘模式：隐藏写实模式专属控件与图例；两套控件互斥，不挤占面板高度 */
+/* 插画沙盘模式：隐藏写实模式专属控件与图例；两套控件互斥，不挤占面板高度。
+   注意：风格下拉 #artMode 必须待在 #artOnly 外面，否则切到卫星后连入口一起消失 */
 body.art #satOnly,body.art .legend{display:none}
 body:not(.art) #artOnly{display:none}
-#artOnly select{font:12px system-ui,"Microsoft YaHei",sans-serif;color:#243042;
+#artOnly select,#artMode{font:12px system-ui,"Microsoft YaHei",sans-serif;color:#243042;
 background:#fff;border:1px solid #d9e1ec;border-radius:5px;padding:3px 5px;
 max-width:118px;flex:1;min-width:0}
-#artOnly .row{margin:5px 0}
+#artOnly .row,#artModeRow{margin:5px 0}
 #artOnly .sep{margin:7px 0 3px}
 </style>
 <script type="importmap">{"imports":{"three":"./vendor/three.module.js"}}</script>
@@ -105,9 +106,11 @@ max-width:118px;flex:1;min-width:0}
 <div class="panel ctrl">
 <div class="row"><label>垂直夸张</label><span class="val" id="exVal">1.0×</span></div>
 <input type="range" id="ex" min="0.5" max="4" step="0.1" value="1">
+<!-- 风格开关常驻：切到卫星后仍然要能切回插画，所以不能放进 #artOnly -->
+<div class="row" id="artModeRow"><label>画面风格</label><select id="artMode">
+  <option value="art">插画沙盘</option><option value="sat">卫星写实</option></select></div>
+<label class="chk" id="gshRow" title="模型脚下一圈柔光投影，不是日照阴影：转到任何角度都在。卫星模式默认开；插画模式勾了底座会自动让位。导出干净图可关掉"><input type="checkbox" id="gsh" checked>接地柔影</label>
 <div id="artOnly">
-  <div class="row"><label>画面风格</label><select id="artMode">
-    <option value="art">插画沙盘</option><option value="sat">卫星写实</option></select></div>
   <div class="row"><label>山体色调</label><select id="pal">
     <option value="autumn">秋冬赭褐</option><option value="loess">暖黄土坡</option>
     <option value="slate">灰岩冷调</option><option value="mono">素模石膏</option></select></div>
@@ -198,14 +201,15 @@ const PALETTES = {
   mono:  [[0,[.55,.55,.53]],[.35,[.70,.70,.68]],[.70,[.84,.84,.82]],
           [1,[.96,.96,.95]]]
 };
-/* 默认插画 + 秋冬赭褐；URL 参数 art= / pal= 可覆盖（供逐帧渲染），其余记在浏览器 */
-let ART = true, PAL = 'autumn';
+/* 默认卫星写实（实际出片用的是卫星图）；URL 参数 art=art / pal= 可覆盖，
+   其余记在浏览器。老存档（没有 v:2 标记）的 art 不再采信，否则升级后还是插画。 */
+let ART = false, PAL = 'autumn';
 const Q0 = new URLSearchParams(location.search);
 if(Q0.has('art'))ART = Q0.get('art') !== 'sat';
 if(Q0.has('pal') && PALETTES[Q0.get('pal')])PAL = Q0.get('pal');
 else try{
   const a=JSON.parse(localStorage.getItem('terrain_hd_art_v1')||'{}');
-  if(!Q0.has('art') && typeof a.art==='boolean')ART=a.art;
+  if(!Q0.has('art') && a.v===2 && typeof a.art==='boolean')ART=a.art;
   if(!Q0.has('pal') && PALETTES[a.pal])PAL=a.pal;
   if(typeof a.base==='boolean')el('base').checked=a.base;
 }catch(e){}
@@ -218,6 +222,15 @@ if(Q0.has('ex')){
   const a=JSON.parse(localStorage.getItem('terrain_hd_art_v1')||'{}');
   if(isFinite(+a.ex))EX0=Math.min(4,Math.max(0.5,+a.ex));
 }catch(e){}
+/* 接地柔影：默认开。URL gsh=0 优先，其次浏览器存档（0=关）。
+   必须单独开 try：上面读 base 的那段被 if(Q0.has('pal')) 的 else 绑住了，带 pal= 的链接会漏读存档 */
+let GSH = true;
+if(Q0.has('gsh')) GSH = Q0.get('gsh') !== '0';
+else try{
+  const a=JSON.parse(localStorage.getItem('terrain_hd_art_v1')||'{}');
+  if(a.gsh===0)GSH=false;
+}catch(e){}
+el('gsh').checked = GSH;
 function colorOf(e){
   const S = PALETTES[PAL] || PALETTES.autumn;
   const t = Math.max(0,Math.min(1,(e-MIN)/Math.max(1e-6,MAX-MIN)));
@@ -267,9 +280,228 @@ const sun = new THREE.DirectionalLight(0xfff1dc,1.35);
 sun.position.set(900,1800,1100);
 scene.add(sun);
 
-const N = D.verts.length;
-const pos = new Float32Array(N*3), col = new Float32Array(N*3), uv = new Float32Array(N*2);
 const NGX = M.grid[0]+1, NGY = M.grid[1]+1, NG = NGX*NGY;
+const NX = M.grid[0], NY = M.grid[1];
+const N0 = D.verts.length;
+const BASE = M.base_m;
+
+/* ===== 沙盘边缘：圆角轮廓 + 等厚切片 + 三段土色 =====
+   edge=0（默认）完全走烘焙好的 D.shell_tris，页面与老版本一像素不差；
+   edge=1 时按参数重建顶面轮廓与侧壁，?erad= / ?etk= 才能实时生效。
+   几何三条铁律：①内缩环按 (seg,frac) 在同一条路径上取点，不能逐点沿内法线位移；
+   ②竖直段 y 必须从唇底起算，从顶边起算会做出一圈近水平台阶；
+   ③顶环必须复用裁剪后的顶点索引，否则顶面与侧壁接缝开缝、non_manifold 立刻非 0。 */
+const EDGE_DEF = {on:1, rad:170, thk:0, bw:10, bh:12, seg:3, prof:'r', tw:30, vseg:12, sch:'auto'};
+const EP = Object.assign({}, EDGE_DEF);
+try{ Object.assign(EP, JSON.parse(localStorage.getItem('terrain_hd_edge_v1')||'{}')); }catch(e){}
+(function(){
+  const num = {ebw:'bw', ebh:'bh', etw:'tw', eseg:'seg', evseg:'vseg', erad:'rad', etk:'thk'};
+  for(const q in num){
+    if(!Q0.has(q))continue;
+    const v = parseFloat(Q0.get(q));
+    if(isFinite(v))EP[num[q]] = v;
+  }
+  if(Q0.has('edge')) EP.on = Q0.get('edge')!=='0';
+  if(Q0.has('eprof')) EP.prof = Q0.get('eprof')==='s'?'s':'r';
+  if(Q0.has('esch')) EP.sch = ['flat','porc','rock','mix','earth','auto'].indexOf(Q0.get('esch'))>=0?Q0.get('esch'):'auto';
+  EP.rad  = Math.max(0, Math.min(400, +EP.rad||0));
+  EP.thk  = Math.max(0, Math.min(300, +EP.thk||0));
+  EP.bw   = Math.max(0, Math.min(20, +EP.bw||0));
+  EP.bh   = Math.max(EP.bw>0?0.5:0, Math.min(20, +EP.bh||0));
+  EP.tw   = Math.max(EP.bw, Math.min(60, +EP.tw||0));
+  EP.seg  = Math.max(1, Math.min(4, Math.round(+EP.seg||1)));
+  EP.vseg = Math.max(2, Math.min(24, Math.round(+EP.vseg||12)));
+})();
+const EDGE_ON = !!EP.on;
+window.__edgeQS = () => 'edge='+(EP.on?1:0)+'&erad='+EP.rad+'&etk='+EP.thk
+  +'&ebw='+EP.bw+'&ebh='+EP.bh
+  +'&eseg='+EP.seg+'&eprof='+EP.prof+'&etw='+EP.tw+'&evseg='+EP.vseg
+  +'&esch='+EP.sch+(GSH?'':'&gsh=0');
+window.__saveEdge = () => { try{ localStorage.setItem('terrain_hd_edge_v1',JSON.stringify(EP)); }catch(e){} };
+
+/* 顶环：与 build.py 的 ring 完全同序（西→北→东→南，每段不含终点）。
+   erad=0 时顶面不裁剪，直接用它；erad>0 时改由 clipTop() 求出裁剪后的环。 */
+const RING=(function(){
+  const a=[];
+  for(let j=0;j<=NY;j++)a.push(0*NGY+j);
+  for(let i=1;i<=NX;i++)a.push(i*NGY+NY);
+  for(let j=NY-1;j>=0;j--)a.push(NX*NGY+j);
+  for(let i=NX-1;i>=1;i--)a.push(i*NGY+0);
+  return a;
+})();
+const GX0 = D.verts[0][0], GX1 = D.verts[NX*NGY][0];
+const GZ0 = D.verts[0][2], GZ1 = D.verts[NY][2];   /* 顶点按 i*NGY+j 排：北边 j=NY 在索引 NY，别写成 NGY */
+const GXMIN=Math.min(GX0,GX1), GXMAX=Math.max(GX0,GX1);
+const GZMIN=Math.min(GZ0,GZ1), GZMAX=Math.max(GZ0,GZ1);
+const CNTX=(GXMIN+GXMAX)*0.5, CNTZ=(GZMIN+GZMAX)*0.5;
+
+/* 圆角矩形路径：rad=0 时退化成 4 点矩形；内缩 d 米用同一套段号，环点才能一一对应。
+   注意 r 要跟着 d 收缩，否则内缩超过圆角半径时直边会翻面。 */
+function pathPoints(rad,d){
+  const x0=GXMIN+d, x1=GXMAX-d, z0=GZMIN+d, z1=GZMAX-d;
+  if(!(rad>0.001)) return [[x0,z0],[x1,z0],[x1,z1],[x0,z1]];
+  let r=rad-d;
+  r=Math.max(0.001, Math.min(r, (x1-x0)*0.5, (z1-z0)*0.5));
+  const c=[[x1-r,z0+r,-90,0],[x1-r,z1-r,0,90],[x0+r,z1-r,90,180],[x0+r,z0+r,180,270]];
+  const out=[], NS=12;
+  for(let q=0;q<4;q++){
+    const cx=c[q][0], cz=c[q][1], a0=c[q][2], a1=c[q][3];
+    for(let s=0;s<=NS;s++){
+      const a=(a0+(a1-a0)*s/NS)*Math.PI/180;
+      out.push([cx+r*Math.cos(a), cz+r*Math.sin(a)]);
+    }
+  }
+  return out;
+}
+function pathAt(P,seg,frac){
+  const n=P.length, a=P[seg%n], b=P[(seg+1)%n];
+  return [a[0]+(b[0]-a[0])*frac, a[1]+(b[1]-a[1])*frac];
+}
+/* 把一个边界点投到路径上，得到 (段号, 段内比例)——内缩环就靠它保持一一对应 */
+function projOnPath(P,x,z){
+  let best=1e18, bs=0, bf=0;
+  for(let i=0;i<P.length;i++){
+    const a=P[i], b=P[(i+1)%P.length];
+    const dx=b[0]-a[0], dz=b[1]-a[1], L2=dx*dx+dz*dz;
+    let t=L2>1e-9?((x-a[0])*dx+(z-a[1])*dz)/L2:0;
+    t=Math.max(0,Math.min(1,t));
+    const px=a[0]+dx*t, pz=a[1]+dz*t;
+    const d2=(x-px)*(x-px)+(z-pz)*(z-pz);
+    if(d2<best){best=d2;bs=i;bf=t;}
+  }
+  return {seg:bs, frac:bf};
+}
+
+/* ---- 顶面按圆角矩形裁剪（Sutherland–Hodgman，路径为凸多边形） ----
+   返回 tri（扁平索引，新点追加在 NG 之后）、extra（新点，带重心权重）、bnd（边界环）。
+   剪出来的新点用重心权重插值 y/uv，保证和原三角面共面，不会在边界起折痕。 */
+function clipTop(rad){
+  const P=pathPoints(rad,0), nP=P.length;
+  const ix0=GXMIN+rad, ix1=GXMAX-rad, iz0=GZMIN+rad, iz1=GZMAX-rad;
+  const V0=D.verts, tri=[], extra=[], weld=new Map();
+  const key=(x,z)=>Math.round(x*10)+':'+Math.round(z*10);
+  const sd=(A,B,p)=>(B[0]-A[0])*(p.z-A[1])-(B[1]-A[1])*(p.x-A[0]);
+  const clipHalf=(poly,A,B)=>{
+    const out=[], n=poly.length;
+    for(let i=0;i<n;i++){
+      const p=poly[i], q=poly[(i+1)%n], sp=sd(A,B,p), sq=sd(A,B,q);
+      if(sp>=0) out.push(p);
+      if((sp>0&&sq<0)||(sp<0&&sq>0)){
+        const t=sp/(sp-sq);
+        out.push({x:p.x+(q.x-p.x)*t, z:p.z+(q.z-p.z)*t,
+          w:[p.w[0]+(q.w[0]-p.w[0])*t, p.w[1]+(q.w[1]-p.w[1])*t, p.w[2]+(q.w[2]-p.w[2])*t]});
+      }
+    }
+    return out;
+  };
+  const T0=D.top_tris;
+  for(let t=0;t<T0.length;t++){
+    const A=T0[t], a=A[0], b=A[1], c=A[2];
+    const pa=V0[a], pb=V0[b], pc=V0[c];
+    const inA=(pa[0]>=ix0&&pa[0]<=ix1&&pa[2]>=iz0&&pa[2]<=iz1);
+    const inB=(pb[0]>=ix0&&pb[0]<=ix1&&pb[2]>=iz0&&pb[2]<=iz1);
+    const inC=(pc[0]>=ix0&&pc[0]<=ix1&&pc[2]>=iz0&&pc[2]<=iz1);
+    if(inA&&inB&&inC){ tri.push(a,b,c); continue; }
+    let poly=[{x:pa[0],z:pa[2],w:[1,0,0]},{x:pb[0],z:pb[2],w:[0,1,0]},{x:pc[0],z:pc[2],w:[0,0,1]}];
+    for(let i=0;i<nP&&poly.length>=3;i++) poly=clipHalf(poly,P[i],P[(i+1)%nP]);
+    if(poly.length<3) continue;
+    const ids=poly.map(function(p){
+      const k=key(p.x,p.z);
+      if(weld.has(k)) return weld.get(k);
+      /* 落在原顶点上（0.15 m 内）就复用原索引 */
+      if(Math.abs(pa[0]-p.x)<0.15&&Math.abs(pa[2]-p.z)<0.15){weld.set(k,a);return a;}
+      if(Math.abs(pb[0]-p.x)<0.15&&Math.abs(pb[2]-p.z)<0.15){weld.set(k,b);return b;}
+      if(Math.abs(pc[0]-p.x)<0.15&&Math.abs(pc[2]-p.z)<0.15){weld.set(k,c);return c;}
+      const id=NG+extra.length;
+      extra.push({x:p.x, z:p.z, w:p.w, abc:[a,b,c]});
+      weld.set(k,id); return id;
+    });
+    for(let i=1;i<ids.length-1;i++){
+      if(ids[0]!==ids[i]&&ids[i]!==ids[i+1]&&ids[0]!==ids[i+1]) tri.push(ids[0],ids[i],ids[i+1]);
+    }
+  }
+  /* 边界：只出现一次的无向边，串成环。串不成就说明裁剪有洞，直接把环留空让自检报出来 */
+  const ec=new Map();
+  const bump=(u,v)=>{const k=u<v?(u*100000+v):(v*100000+u); ec.set(k,(ec.get(k)||0)+1);};
+  for(let i=0;i<tri.length;i+=3){ bump(tri[i],tri[i+1]); bump(tri[i+1],tri[i+2]); bump(tri[i+2],tri[i]); }
+  const adj=new Map();
+  ec.forEach(function(cnt,k){
+    if(cnt!==1) return;
+    const u=Math.floor(k/100000), v=k%100000;
+    if(!adj.has(u))adj.set(u,[]);
+    if(!adj.has(v))adj.set(v,[]);
+    adj.get(u).push(v); adj.get(v).push(u);
+  });
+  let loop=[];
+  if(adj.size){
+    const start=adj.keys().next().value;
+    loop=[start];
+    let prev=-1, cur=start, guard=0;
+    while(guard++<1e6){
+      const ns=adj.get(cur).filter(function(x){return x!==prev;});
+      if(!ns.length) break;
+      const nx=ns[0];
+      if(nx===start) break;
+      loop.push(nx); prev=cur; cur=nx;
+    }
+  }
+  return {tri:tri, extra:extra, loop:loop, nP:nP, path:P};
+}
+
+/* 环剖面：先唇口（倒角/圆弧），后竖直收分。kind 1=唇口（按 drop 落），2=竖直（按 f 插值）。
+   等厚切片时底环必须回到 inset 0——底面就是顶面复制下沉，侧壁要正好接在它外沿上。 */
+function edgeProfile(){
+  const out=[{ins:0,drop:0,kind:0}];
+  if(EP.bw>0||EP.bh>0){
+    for(let s=1;s<=EP.seg;s++){
+      const t=s/EP.seg;
+      if(EP.prof==='r')
+        out.push({ins:EP.bw*Math.sin(t*Math.PI/2), drop:EP.bh*(1-Math.cos(t*Math.PI/2)), kind:1});
+      else
+        out.push({ins:EP.bw*t, drop:EP.bh*t, kind:1});
+    }
+  }
+  const insEnd = EP.thk>0 ? 0 : EP.tw;
+  for(let s=1;s<=EP.vseg;s++)
+    out.push({ins:EP.bw+(insEnd-EP.bw)*(s/EP.vseg), f:s/EP.vseg, kind:2});
+  return out;
+}
+
+/* 顶面：erad>0 时裁剪，环取裁剪后的边界；否则沿用未裁剪的网格环 */
+const CLIP = (EDGE_ON && EP.rad>0) ? clipTop(EP.rad) : null;
+const TOPTRIS = CLIP ? CLIP.tri : D.top_tris;
+function vyOf(vid){
+  if(vid<NG) return D.verts[vid][1];
+  const e=CLIP.extra[vid-NG], A=e.abc;
+  return e.w[0]*D.verts[A[0]][1] + e.w[1]*D.verts[A[1]][1] + e.w[2]*D.verts[A[2]][1];
+}
+/* D.uv 是 [u,v] 成对数组（不是扁平表）：取值必须写 D.uv[vid][k]，
+   早前写成 D.uv[vid*2+k] 会让裁剪新点的 uv 变成 NaN —— 顶面边缘那圈贴图会取错色 */
+function vuvOf(vid,k){
+  if(vid<NG) return D.uv[vid][k];
+  const e=CLIP.extra[vid-NG], A=e.abc, U=D.uv;
+  return e.w[0]*U[A[0]][k] + e.w[1]*U[A[1]][k] + e.w[2]*U[A[2]][k];
+}
+const BND = (function(){
+  const P = CLIP ? CLIP.path : pathPoints(0,0);
+  const src = CLIP ? CLIP.loop : RING;
+  return src.map(function(vid){
+    const x = vid<NG ? D.verts[vid][0] : CLIP.extra[vid-NG].x;
+    const z = vid<NG ? D.verts[vid][2] : CLIP.extra[vid-NG].z;
+    const pr = projOnPath(P, x, z);
+    return {vid:vid, seg:pr.seg, frac:pr.frac};
+  });
+})();
+const R = BND.length;
+const RIMY = BND.map(function(b){return vyOf(b.vid);});
+const PROF = EDGE_ON ? edgeProfile() : [];
+const NRS = PROF.length;
+const NRW = EDGE_ON ? (EP.thk>0 ? NRS-2 : NRS-1) : 0;   /* 要新建顶点的环数（等厚时底环用孪生点） */
+const TP = EDGE_ON ? (CLIP ? NG+CLIP.extra.length : NG) : N0;
+const EXTRA = NRW*R;
+const NV = EDGE_ON ? TP + (EP.thk>0 ? TP : 1) + EXTRA : N0;
+const pos = new Float32Array(NV*3), col = new Float32Array(NV*3), uv = new Float32Array(NV*2);
+const SH = {hN:null, idx:null};
 /* 陡坡压暗，增强插画沙盘的块面层次（grid 顶点顺序 i*(NY+1)+j） */
 function slopeShade(k){
   if(k>=NG)return 1;
@@ -280,17 +512,341 @@ function slopeShade(k){
   return 1-Math.min(.30,Math.hypot(dx,dz)*0.55);
 }
 function fillColors(){
-  for(let i=0;i<N;i++){
+  const lim = EDGE_ON ? NG : N0;      /* edge=1 时烘焙的旧侧壁顶点用不上，别浪费也别污染 */
+  for(let i=0;i<lim;i++){
     const p=D.verts[i], c=colorOf(D.elev[i]), t=D.uv[i], s=slopeShade(i);
     pos[i*3]=p[0]; pos[i*3+1]=p[1]; pos[i*3+2]=p[2];
     col[i*3]=c[0]*s; col[i*3+1]=c[1]*s; col[i*3+2]=c[2]*s;
     uv[i*2]=t[0]; uv[i*2+1]=t[1];
   }
+  /* 裁剪新增点：y / uv / 陡坡暗度都按重心权重取，和原三角面共面，边界不起折痕 */
+  if(EDGE_ON && CLIP){
+    for(let j=0;j<CLIP.extra.length;j++){
+      const e=CLIP.extra[j], i=NG+j, A=e.abc;
+      const y=vyOf(i);
+      const s=e.w[0]*slopeShade(A[0])+e.w[1]*slopeShade(A[1])+e.w[2]*slopeShade(A[2]);
+      const c=colorOf(y+M.elev_min);
+      pos[i*3]=e.x; pos[i*3+1]=y; pos[i*3+2]=e.z;
+      col[i*3]=c[0]*s; col[i*3+1]=c[1]*s; col[i*3+2]=c[2]*s;
+      uv[i*2]=vuvOf(i,0); uv[i*2+1]=vuvOf(i,1);
+    }
+  }
 }
 fillColors();
+
+/* ---- 侧壁几何：顶环用裁剪后的环，中间环按 (seg,frac) 内缩；
+        等厚切片时底环直接用孪生点，底盖 = 顶面三角反向复制 ---- */
+const WALL_BASE = TP + (EP.thk>0 ? TP : 1);
+const LOOP_CCW = (function(){
+  let a=0;
+  for(let i=0;i<BND.length;i++){
+    const p=BND[i], q=BND[(i+1)%BND.length];
+    const x1 = p.vid<NG?D.verts[p.vid][0]:CLIP.extra[p.vid-NG].x;
+    const z1 = p.vid<NG?D.verts[p.vid][2]:CLIP.extra[p.vid-NG].z;
+    const x2 = q.vid<NG?D.verts[q.vid][0]:CLIP.extra[q.vid-NG].x;
+    const z2 = q.vid<NG?D.verts[q.vid][2]:CLIP.extra[q.vid-NG].z;
+    a += x1*z2-x2*z1;
+  }
+  return a>0;
+})();
+function vIdxOf(b,k){
+  if(b===0) return BND[k].vid;
+  if(EP.thk>0 && b===NRS-1) return TP + BND[k].vid;
+  return WALL_BASE + (b-1)*R + k;
+}
+function buildShellGeo(){
+  const hN = new Float32Array(Math.max(1,EXTRA));
+  const idx = [];
+  const spanOf = function(k){return EP.thk>0 ? EP.thk : RIMY[k]-BASE;};
+  const endYOf = function(k){return EP.thk>0 ? RIMY[k]-EP.thk : BASE;};
+  for(let b=1;b<=NRW;b++){
+    const pr=PROF[b], P=pathPoints(EP.rad, pr.ins);
+    for(let k=0;k<R;k++){
+      const xy=pathAt(P,BND[k].seg,BND[k].frac);
+      const lipY=RIMY[k]-EP.bh;
+      const y = pr.kind===1 ? RIMY[k]-pr.drop : lipY+(endYOf(k)-lipY)*pr.f;
+      const i=WALL_BASE+(b-1)*R+k;
+      pos[i*3]=xy[0]; pos[i*3+1]=y; pos[i*3+2]=xy[1];
+      uv[i*2]=vuvOf(BND[k].vid,0); uv[i*2+1]=vuvOf(BND[k].vid,1);
+      hN[i-WALL_BASE]=Math.max(0,Math.min(1,(RIMY[k]-y)/Math.max(1e-6,spanOf(k))));
+    }
+  }
+  if(EP.thk>0){
+    /* 底部孪生点：与顶面同 x/z，y 下沉 thk；底盖用顶面三角反绕序，合成密闭实体 */
+    for(let v=0;v<TP;v++){
+      const i=TP+v;
+      const x = v<NG ? D.verts[v][0] : CLIP.extra[v-NG].x;
+      const z = v<NG ? D.verts[v][2] : CLIP.extra[v-NG].z;
+      pos[i*3]=x; pos[i*3+1]=vyOf(v)-EP.thk; pos[i*3+2]=z;
+      uv[i*2]=vuvOf(v,0); uv[i*2+1]=vuvOf(v,1);
+    }
+    const T=TOPTRIS;
+    if(typeof T[0]==='number'){
+      for(let t=0;t<T.length;t+=3) idx.push(TP+T[t+2], TP+T[t+1], TP+T[t]);
+    }else{
+      T.forEach(function(tr){ idx.push(TP+tr[2], TP+tr[1], TP+tr[0]); });
+    }
+  }else{
+    const cIdx=TP;
+    pos[cIdx*3]=0; pos[cIdx*3+1]=BASE; pos[cIdx*3+2]=0;
+    uv[cIdx*2]=0.5; uv[cIdx*2+1]=0.5;
+    hN[cIdx-WALL_BASE]=1;
+  }
+  /* 侧壁条带（绕序按环方向统一，凸路径下不能逐面瞎翻） */
+  for(let b=0;b<NRS-1;b++){
+    for(let k=0;k<R;k++){
+      const j=(k+1)%R;
+      const A=vIdxOf(b,k), Aj=vIdxOf(b,j), Bj=vIdxOf(b+1,j), Bk=vIdxOf(b+1,k);
+      if(LOOP_CCW){ idx.push(A,Aj,Bj, A,Bj,Bk); }
+      else        { idx.push(A,Bj,Aj, A,Bk,Bj); }
+    }
+  }
+  if(!(EP.thk>0)){
+    const cIdx=TP;
+    for(let k=0;k<R;k++){
+      const a=vIdxOf(NRS-1,k), b=vIdxOf(NRS-1,(k+1)%R);
+      if(LOOP_CCW) idx.push(cIdx,a,b); else idx.push(cIdx,b,a);
+    }
+  }
+  SH.hN=hN; SH.idx=idx; SH.base=WALL_BASE;
+}
+if(EDGE_ON) buildShellGeo();
+
+/* ---- 侧壁着色：白瓷渐变 / 岩层 / 单色加深，全部写进独立顶点色 ---- */
+const PORC = [0.912,0.894,0.856];          /* 暖白瓷：别用纯白，否则和白底/台面糊在一起 */
+const PORC_SAT = [0.80,0.78,0.73];         /* 卫星模式的低饱和土灰 */
+const STRATA = [[.72,.66,.56],[.64,.57,.47],[.55,.48,.40],[.45,.40,.34],[.36,.32,.28],[.78,.73,.63]];
+/* 视频里按像素采到的三段土色（sRGB）：上 #8d745c / 中 #6c594a / 下 #555246，底面 #3f3b33。
+   侧壁走不受光材质，顶点色就是最终色，所以这里直接存 sRGB→linear 的目标值。 */
+const S2L = function(c){return Math.pow(c,2.2);};
+/* 侧壁用不受光材质，顶点色就是最终色，所以这里直接给 sRGB→linear 的目标值。
+   h：0 = 顶边，1 = 底边；sh = 按朝向给的假明暗（4 面不完全一样，才有立体感）。 */
+const EARTH = [[0x8d,0x74,0x5c],[0x6c,0x59,0x4a],[0x55,0x52,0x46],[0x3f,0x3b,0x33]]
+  .map(function(a){return a.map(function(v){return S2L(v/255);});});
+const EK = 1.0;
+function smoothstep(a,b,x){
+  const t=Math.max(0,Math.min(1,(x-a)/Math.max(1e-6,b-a)));
+  return t*t*(3-2*t);
+}
+function mixc(a,b,f){return [a[0]+(b[0]-a[0])*f, a[1]+(b[1]-a[1])*f, a[2]+(b[2]-a[2])*f];}
+function chash(x,z){const v=Math.sin(x*127.1+z*311.7)*43758.5453; return v-Math.floor(v);}
+function vnoise(x,z,s){
+  const X=x/s, Z=z/s, i=Math.floor(X), j=Math.floor(Z);
+  const fx=smoothstep(0,1,X-i), fz=smoothstep(0,1,Z-j);
+  return (chash(i,j)*(1-fx)+chash(i+1,j)*fx)*(1-fz)+(chash(i,j+1)*(1-fx)+chash(i+1,j+1)*fx)*fz;
+}
+function strataColor(y,x,z){
+  const REL=Math.max(1e-6,MAX-MIN), NB=STRATA.length;
+  const v=y/REL;                                     /* 模型 y 已减 elev_min */
+  const j=(vnoise(x,z,90)-0.5)*0.55/NB;
+  const t=Math.max(0,Math.min(NB-1e-6,(v+j)*NB));
+  const b0=Math.floor(t), fr=t-b0;
+  let c=mixc(STRATA[b0], STRATA[Math.min(b0+1,NB-1)], smoothstep(0.35,1,fr));
+  const g=0.94+0.12*vnoise(x,z,17);
+  return [c[0]*g, c[1]*g, c[2]*g];
+}
+/* h：0 = 顶边，1 = 底边。顶边 7% 提亮做「亮唇」，底部 14% 压暗做接地感 */
+function earthColor(h,x,z,sh){
+  const g = 1 + 0.08*(vnoise(x,z,60)-0.5);
+  const c = (h<0.42) ? mixc(EARTH[0],EARTH[1], smoothstep(0.02,0.42,h))
+                     : mixc(EARTH[1],EARTH[2], smoothstep(0.42,0.90,h));
+  /* 顶边 3% 压一道暗折线，再 6–22% 提亮做亮唇 —— 参考视频里最显眼的就是这一圈 */
+  const crease = 1 - 0.20*(1-smoothstep(0,0.035,h));
+  const rim = 1 + 0.13*smoothstep(0.02,0.06,h)*(1-smoothstep(0.10,0.22,h));
+  const dk  = 1 - 0.16*smoothstep(0.86,1,h);
+  const k = EK*g*rim*crease*dk*(sh||1);
+  return [c[0]*k, c[1]*k, c[2]*k];
+}
+/* ---- 侧壁取色：卫星模式沿边界逐点采 satellite.jpg，插画模式直接用调色板边界色 ----
+   satTex 必须在这里声明（paintShell 首次执行之前），写到后面会命中 let 的 TDZ 直接白屏。 */
+let satTex = null;
+let SATPX = null;                    /* {w,h,data} 降采样后的卫星像素表 */
+let SAT_FAIL = false;                /* canvas 被污染（file:// 直开）时只试一次 */
+const SAT_FALLBACK = [[0x4a,0x51,0x42],[0x3f,0x45,0x38],[0x33,0x38,0x30]]
+  .map(function(a){return a.map(function(v){return S2L(v/255);});});
+/* 512 宽降采样：drawImage 自带双线性平滑，等于每个采样点取 5×5 源像素均值，比单点取样稳 */
+function satPrepare(){
+  if(SATPX || SAT_FAIL) return SATPX;
+  const img = satTex && satTex.image;
+  if(!img || !img.width) return null;          /* 贴图还没加载完，等 onLoad 再来 */
+  try{
+    const w = 512, h = Math.max(1, Math.round(w*img.height/img.width));
+    const cv = document.createElement('canvas'); cv.width=w; cv.height=h;
+    const ctx = cv.getContext('2d', {willReadFrequently:true});
+    ctx.drawImage(img, 0, 0, w, h);
+    SATPX = {w:w, h:h, data:ctx.getImageData(0,0,w,h).data};
+  }catch(e){ SAT_FAIL = true; SATPX = null; }
+  return SATPX;
+}
+/* uv → 卫星色（linear）。build.py 写 uv 时已把行号翻转过，取图时要再翻回来 */
+function satColorAt(u,v){
+  const P = SATPX;
+  if(!P) return null;
+  const x = Math.max(0, Math.min(P.w-1, Math.round(u*(P.w-1))));
+  const y = Math.max(0, Math.min(P.h-1, Math.round((1-v)*(P.h-1))));
+  const i = (y*P.w + x)*4, d = P.data;
+  return [S2L(d[i]/255), S2L(d[i+1]/255), S2L(d[i+2]/255)];
+}
+/* 边界取色：先逐点采（卫星）或取调色板边界色（插画），再做环形平滑 + 压向区域均值。
+   直接拿逐点原色上去会出现一条条竖直色柱（地块、道路、裸岩都各走各的），像融化了一样。 */
+function bndColors(){
+  const out = new Array(R);
+  if(!ART){
+    satPrepare();
+    const raw = new Array(R);
+    let ok = true;
+    for(let k=0;k<R && ok;k++){
+      const c = satColorAt(vuvOf(BND[k].vid,0), vuvOf(BND[k].vid,1));
+      if(c) raw[k]=c; else ok=false;
+    }
+    if(!ok){ for(let k=0;k<R;k++) out[k]=SAT_FALLBACK[0]; return out; }
+    const K=9, sm=new Array(R);                    /* ±9 点环形盒式平滑 */
+    for(let k=0;k<R;k++){
+      let r=0,g=0,b=0;
+      for(let d=-K;d<=K;d++){ const c=raw[((k+d)%R+R)%R]; r+=c[0]; g+=c[1]; b+=c[2]; }
+      sm[k]=[r/(2*K+1), g/(2*K+1), b/(2*K+1)];
+    }
+    let mr=0,mg=0,mb=0;
+    for(const c of sm){ mr+=c[0]; mg+=c[1]; mb+=c[2]; }
+    mr/=R; mg/=R; mb/=R;
+    for(let k=0;k<R;k++) out[k]=mixc(sm[k],[mr,mg,mb],0.62);   /* 只留 38% 的局部差异 */
+    return out;
+  }
+  /* 插画：调色板边界色本身变化温和，轻平滑一次就够，免得山脊沟谷交界冒竖纹 */
+  for(let k=0;k<R;k++){
+    let r=0,g=0,b=0;
+    for(let d=-3;d<=3;d++){
+      const v=BND[((k+d)%R+R)%R].vid;
+      r+=col[v*3]; g+=col[v*3+1]; b+=col[v*3+2];
+    }
+    out[k]=[r/7,g/7,b/7];
+  }
+  return out;
+}
+/* auto：三段比例按 sRGB 口径给（乘进 linear 前统一 ^2.2，否则同样的数字会暗一大截）。
+   卫星底色调本就深，压得轻一点；插画底色调浅，压得重一点才有「切面」感。 */
+function autoColor(h,x,z,bc,sh){
+  /* 三段起点都低于 1：侧壁从边缘起就该比顶面暗一档，否则上半截和顶面糊成一片，
+     看起来像斜坡而不是切面。插画顶面浅，压得重；卫星顶面本就深，压得轻。 */
+  const b0 = ART?0.80:0.92, b1 = ART?0.62:0.76, b2 = ART?0.46:0.56;
+  const band = h<0.35 ? b0+(b1-b0)*smoothstep(0.02,0.35,h)
+                      : b1+(b2-b1)*smoothstep(0.35,0.90,h);
+  /* 不画「暗折线 + 亮唇」那种硬边高光：边缘只有 1–2 px 宽，画出来像一圈白描。
+     改成从边缘往下 10% 慢慢提亮 5%，远看是柔和的圆角反光。 */
+  const rim = 1 + 0.05*smoothstep(0,0.10,h)*(1-smoothstep(0.22,0.55,h));
+  const dk  = 1 - 0.18*smoothstep(0.85,1,h);
+  const g = 1 + 0.08*(vnoise(x,z,60)-0.5);
+  const k = Math.pow(band*rim*dk*g*(sh||1), 2.2);
+  return [bc[0]*k, bc[1]*k, bc[2]*k];
+}
+function paintShell(){
+  if(!EDGE_ON)return;
+  const white = ART ? PORC : PORC_SAT;
+  /* flat 沿用老版本那口单色（调色板最低色提亮），这样「只改形状」时颜色与现状一致 */
+  const lo = (PALETTES[PAL]||PALETTES.autumn)[0][1];
+  const FLAT = [lo[0]*1.1+.08, lo[1]*1.1+.08, lo[2]*1.1+.08];
+  /* 等厚：底面（孪生点）统一压暗成土色，从下面看不会露出白洞 */
+  if(EP.thk>0){
+    const dc = EP.sch==='auto' ? (ART?EARTH[3]:SAT_FALLBACK[2]) : EARTH[3];
+    const kk=EK*0.85;
+    for(let v=0;v<TP;v++){
+      const i=TP+v;
+      col[i*3]=dc[0]*kk; col[i*3+1]=dc[1]*kk; col[i*3+2]=dc[2]*kk;
+    }
+  }
+  /* 每个环点的外法线 → 假明暗：不受光材质也能看出 4 个面不一样 */
+  const SR=[];
+  (function(){
+    const LN=Math.hypot(900,1100), LX=900/LN, LZ=1100/LN;
+    for(let k=0;k<R;k++){
+      const p=BND[(k-1+R)%R], q=BND[(k+1)%R];
+      const x1=p.vid<NG?D.verts[p.vid][0]:CLIP.extra[p.vid-NG].x;
+      const z1=p.vid<NG?D.verts[p.vid][2]:CLIP.extra[p.vid-NG].z;
+      const x2=q.vid<NG?D.verts[q.vid][0]:CLIP.extra[q.vid-NG].x;
+      const z2=q.vid<NG?D.verts[q.vid][2]:CLIP.extra[q.vid-NG].z;
+      const dx=x2-x1, dz=z2-z1, L=Math.hypot(dx,dz)||1;
+      let nx=dz/L, nz=-dx/L;
+      if(!LOOP_CCW){nx=-nx; nz=-nz;}
+      SR.push(0.93+0.17*Math.max(0,nx*LX+nz*LZ));
+    }
+  })();
+  const BC = (EP.sch==='auto') ? bndColors() : null;
+  /* 卫星模式下顶面走贴图、顶点色不参与渲染，于是边界那一圈可以安全地刷成侧壁色。
+     不刷的话它会保留调色板色（浅赭），侧壁第一道插值就从那圈色起步——
+     远看就是沿顶边镶了一条浅色描边。插画模式不能这么干：那圈色就是顶面本身的颜色。 */
+  if(BC && !ART){
+    for(let k=0;k<R;k++){
+      const v=BND[k].vid, c=autoColor(0,pos[v*3],pos[v*3+2],BC[k],SR[k]);
+      col[v*3]=c[0]; col[v*3+1]=c[1]; col[v*3+2]=c[2];
+    }
+  }
+  for(let b=1;b<=NRW;b++){
+    for(let k=0;k<R;k++){
+      const i=SH.base+(b-1)*R+k, h=SH.hN[i-SH.base];
+      const rc=[col[BND[k].vid*3], col[BND[k].vid*3+1], col[BND[k].vid*3+2]];
+      let c;
+      if(EP.sch==='flat'){
+        const d=1-0.10*h;
+        c=[FLAT[0]*d, FLAT[1]*d, FLAT[2]*d];
+      }else if(EP.sch==='rock'){
+        c=strataColor(pos[i*3+1],pos[i*3],pos[i*3+2]);
+        const d=1-0.08*smoothstep(0.80,1,h); c=[c[0]*d,c[1]*d,c[2]*d];
+      }else if(EP.sch==='earth'){
+        c=earthColor(h,pos[i*3],pos[i*3+2],SR[k]);
+      }else if(EP.sch==='auto'){
+        c=autoColor(h,pos[i*3],pos[i*3+2],BC[k],SR[k]);
+      }else{
+        const band = EP.sch==='mix' ? strataColor(pos[i*3+1],pos[i*3],pos[i*3+2]) : rc;
+        c = mixc(band, white, smoothstep(0,0.24,h));
+        const hi = 1+0.05*(1-smoothstep(0,0.12,h));
+        const dk = 1-0.30*smoothstep(0.50,1,h);
+        c=[c[0]*hi*dk, c[1]*hi*dk, c[2]*hi*dk];
+      }
+      col[i*3]=c[0]; col[i*3+1]=c[1]; col[i*3+2]=c[2];
+    }
+  }
+}
+if(EDGE_ON) paintShell();
+
+/* 侧壁取色探针：自检脚本用它判断「侧壁是不是真的跟着卫星图/调色板走」。
+   avg = 边界 uv 采到的平均色，wall = 中间那一圈侧壁顶点的平均顶点色（都已转回 sRGB 0-255）。 */
+window.__satProbe = function(){
+  const out = {ok:0, fail:SAT_FAIL?1:0, art:ART?1:0, sch:EP.sch, n:0, avg:null, wall:null};
+  if(SATPX){
+    let r=0,g=0,b=0,n=0;
+    for(let k=0;k<R;k++){
+      const c=satColorAt(vuvOf(BND[k].vid,0),vuvOf(BND[k].vid,1));
+      if(c){r+=c[0];g+=c[1];b+=c[2];n++;}
+    }
+    if(n){ out.ok=1; out.n=n; out.avg=[r/n,g/n,b/n].map(v=>Math.round(255*Math.pow(Math.max(0,Math.min(1,v)),1/2.2))); }
+  }
+  if(EDGE_ON && NRW>0){
+    const b=Math.max(1,Math.round(NRW*0.5)), base=SH.base+(b-1)*R;
+    let r=0,g=0,bb=0;
+    for(let k=0;k<R;k++){
+      const i=base+k;
+      r+=col[i*3];g+=col[i*3+1];bb+=col[i*3+2];
+    }
+    out.wall=[r/R,g/R,bb/R].map(v=>Math.round(255*Math.pow(Math.max(0,Math.min(1,v)),1/2.2)));
+  }
+  return out;
+};
+/* 信息面板的「网格 V/T」取的是烘焙值（就是 edge=0 那一份），开了新边缘对不上，
+   换成运行期实际数量，免得看着像面数翻倍/对折。两种输入都兼容：扁平索引或三元组。 */
+if(EDGE_ON){
+  const tTop = (typeof TOPTRIS[0]==='number') ? TOPTRIS.length/3 : TOPTRIS.length;
+  const tSh  = (typeof SH.idx[0]==='number') ? SH.idx.length/3 : SH.idx.length;
+  const _bs = el('meta').querySelectorAll('.kv b');
+  if(_bs.length) _bs[_bs.length-1].textContent = NV+' 顶点 / '+Math.round(tTop+tSh)+' 面';
+}
+
 function geometry(tris){
-  const arr=new Uint32Array(tris.length*3);
-  tris.forEach((t,i)=>{arr[i*3]=t[0];arr[i*3+1]=t[1];arr[i*3+2]=t[2];});
+  /* 兼容两种输入：三角形数组（D.top_tris / D.shell_tris）与扁平索引（buildShellGeo 的 SH.idx） */
+  const flat = typeof tris[0] === 'number';
+  const n = flat ? tris.length/3 : tris.length;
+  const arr = new Uint32Array(n*3);
+  if(flat) arr.set(tris);
+  else tris.forEach((t,i)=>{arr[i*3]=t[0];arr[i*3+1]=t[1];arr[i*3+2]=t[2];});
   const g=new THREE.BufferGeometry();
   g.setAttribute('position',new THREE.BufferAttribute(pos,3));
   g.setAttribute('color',new THREE.BufferAttribute(col,3));
@@ -299,10 +855,12 @@ function geometry(tris){
   g.computeVertexNormals();
   return g;
 }
-const topGeo = geometry(D.top_tris);
-const shellGeo = geometry(D.shell_tris);
+const topGeo = geometry(TOPTRIS);
+const shellGeo = geometry(EDGE_ON ? SH.idx : D.shell_tris);
 const topMat = new THREE.MeshStandardMaterial({vertexColors:true,roughness:.95,metalness:0,side:THREE.DoubleSide});
-const shellMat = new THREE.MeshStandardMaterial({color:0x6b5c4c,roughness:1,side:THREE.DoubleSide});
+const shellMat = EDGE_ON
+  ? new THREE.MeshBasicMaterial({vertexColors:true,side:THREE.DoubleSide,toneMapped:false})
+  : new THREE.MeshStandardMaterial({color:0x6b5c4c,roughness:1,metalness:0,side:THREE.DoubleSide});
 const topMesh = new THREE.Mesh(topGeo,topMat);
 const shellMesh = new THREE.Mesh(shellGeo,shellMat);
 const group = new THREE.Group();
@@ -330,19 +888,106 @@ const PAD=55, W0=M.width_m+2*PAD, H0=M.height_m+2*PAD, R0=Math.min(W0,H0)*0.14;
 const baseGroup=new THREE.Group();
 const shadow=rrMesh(W0+26,H0+26,R0+10,0x2b2b2b,-5,.075);
 shadow.position.x=14; shadow.position.z=-18;
-baseGroup.add(shadow,
-  rrMesh(W0+14,H0+14,R0+6,0xffffff,-1.5,1),
-  rrMesh(W0,H0,R0,0xd9d2c4,0,1));
+/* 切片模式用带渐变的柔影：硬边石板影在低机位会变成一大块灰地毯 */
+const softTex=(function(){
+  const c=document.createElement('canvas'); c.width=c.height=256;
+  const g=c.getContext('2d');
+  const grd=g.createRadialGradient(128,128,34,128,128,126);
+  grd.addColorStop(0,'rgba(0,0,0,0.30)');
+  grd.addColorStop(0.52,'rgba(0,0,0,0.13)');
+  grd.addColorStop(1,'rgba(0,0,0,0)');
+  g.fillStyle=grd; g.fillRect(0,0,256,256);
+  const t=new THREE.CanvasTexture(c); t.colorSpace=THREE.SRGBColorSpace; return t;
+})();
+const softShadow=new THREE.Mesh(new THREE.PlaneGeometry(W0*1.16,H0*1.16),
+  new THREE.MeshBasicMaterial({map:softTex,transparent:true,depthWrite:false,opacity:1.0}));
+softShadow.rotation.x=-Math.PI/2;
+softShadow.position.set(12,-2,-14);
+softShadow.visible=false;
+const basePlateA=rrMesh(W0+14,H0+14,R0+6,0xffffff,-1.5,1);
+const basePlateB=rrMesh(W0,H0,R0,0xd9d2c4,0,1);
+baseGroup.add(shadow, softShadow, basePlateA, basePlateB);
 scene.add(baseGroup);
-function syncBase(){baseGroup.position.y=M.base_m*group.scale.y;}
+
+/* ===== 接地柔影 gsh：按 BND 真实轮廓画两遍高斯羽化，贴地不投影 =====
+   不用椭圆/径向渐变：本区 1346×2106 的长条 + 404 点圆角边界，椭圆必然露馅。
+   两遍 alpha 相乘叠加：窄的一遍贴边给「压住纸面」的实感，宽的一遍铺长尾。 */
+const GSH_RING   = 66;                 // 羽化总宽 m（用 __gshProbe().featherM 校）
+const GSH_MARGIN = GSH_RING*2.4;       // 158 m：模糊尾巴不能被画布边裁成硬切
+const GSX0=GXMIN-GSH_MARGIN, GSX1=GXMAX+GSH_MARGIN;
+const GSZ0=GZMIN-GSH_MARGIN, GSZ1=GZMAX+GSH_MARGIN;
+const GSW=GSX1-GSX0, GSD=GSZ1-GSZ0;
+const GCW=1024, GCH=Math.round(GCW*GSD/GSW);   // 1024×≈1500，约 1.6 m/px
+const GMPP=GSW/GCW;                    // 米 / 像素：blur(px) = 米 / GMPP
+let GSH_CTX=null, GSH_CACHE=null;
+function gshXZ(k){                     // BND 第 k 点的模型 x/z（裁切新点也要覆盖）
+  const b=BND[k], v=b.vid;
+  return v<NG ? [D.verts[v][0],D.verts[v][2]] : [CLIP.extra[v-NG].x,CLIP.extra[v-NG].z];
+}
+const gshTex=(function(){
+  const cv=document.createElement('canvas'); cv.width=GCW; cv.height=GCH;
+  const g=cv.getContext('2d'); GSH_CTX=g;
+  const px=x=>(x-GSX0)/GMPP, pz=z=>(z-GSZ0)/GMPP;
+  const trace=()=>{
+    g.beginPath();
+    for(let k=0;k<R;k++){
+      const p=gshXZ(k);
+      k?g.lineTo(px(p[0]),pz(p[1])):g.moveTo(px(p[0]),pz(p[1]));
+    }
+    g.closePath();
+  };
+  const stamp=(sigM,a)=>{
+    g.save();
+    g.globalAlpha=a;
+    g.filter='blur('+(sigM/GMPP).toFixed(2)+'px)';
+    g.fillStyle='#1e242a';
+    trace(); g.fill();
+    g.restore();
+  };
+  stamp(9, 0.62);
+  stamp(26, 0.46);
+  const t=new THREE.CanvasTexture(cv);
+  t.colorSpace=THREE.SRGBColorSpace;
+  t.anisotropy=renderer.capabilities.getMaxAnisotropy();
+  return t;
+})();
+const gshMat=new THREE.MeshBasicMaterial({map:gshTex,transparent:true,depthWrite:false,
+  side:THREE.DoubleSide,toneMapped:false,opacity:0.50,
+  /* 3800 m 处 24-bit 深度精度约 0.86 m，0.6 m 的高差挡不住 z-fighting，得靠 polygonOffset */
+  polygonOffset:true,polygonOffsetFactor:-2,polygonOffsetUnits:-2});
+const gshMesh=new THREE.Mesh(new THREE.PlaneGeometry(GSW,GSD),gshMat);
+gshMesh.rotation.x=-Math.PI/2;
+gshMesh.position.set((GSX0+GSX1)/2,(M.base_m-0.6),(GSZ0+GSZ1)/2);
+gshMesh.visible=false;
+group.add(gshMesh);   /* 进 group：y 自动跟 group.scale.y(=EX0)；exportGroup 只 clone 顶面+侧壁，不会进 STL/GLB */
+function syncShadows(){
+  const slab = EDGE_ON && EP.thk>0;
+  /* 托盘（插画 + 勾底座）自带硬边影，柔影让位，否则会压在白边上、变成双层影 */
+  const on = GSH && !(ART && el('base').checked);
+  gshMesh.visible = on;
+  gshMesh.position.y = (slab ? -EP.thk : M.base_m) - 0.6;
+  gshMat.opacity = ART ? 0.38 : 0.50;   /* 白底压得轻一点；#f4f6f9 上要压得住 */
+  softShadow.visible = slab && !on;     /* 永远只有一层影 */
+}
+
+/* 等厚切片时模型是浮起来的，石板会穿模：收掉石板只留柔影（参考视频就是浮岛 + 淡影） */
+function syncBase(){
+  const slab = EDGE_ON && EP.thk>0;
+  basePlateA.visible=basePlateB.visible=!slab;
+  /* 切片：换成柔影，硬边石板影在低机位会变成一大块灰地毯 */
+  shadow.visible=!slab;
+  const lowY = slab ? -EP.thk : M.base_m;
+  baseGroup.position.y=(lowY-(slab?1.5:0))*group.scale.y;
+  syncShadows();   /* 石板/柔影谁上，统一由它判（含 ex 变化后重算 y） */
+}
 syncBase();
 
 function recolor(){
   fillColors();
+  paintShell();
   topGeo.attributes.color.needsUpdate=true;
   shellGeo.attributes.color.needsUpdate=true;
 }
-let satTex = null;
 function applyMode(){
   const on = !ART && el('sat').checked && satTex;
   topMat.map = on ? satTex : null;
@@ -352,7 +997,10 @@ function applyMode(){
 new THREE.TextureLoader().load('./satellite.jpg', t=>{
   t.colorSpace = THREE.SRGBColorSpace;
   t.anisotropy = renderer.capabilities.getMaxAnisotropy();
-  satTex = t; applyMode();
+  satTex = t; SATPX = null; SAT_FAIL = false;
+  /* 首帧画侧壁时贴图还没到，只能回退深橄榄；到货后按真实地物色重刷一遍 */
+  if(EDGE_ON && EP.sch==='auto') recolor();
+  applyMode();
 }, undefined, e=>console.warn('satellite.jpg unavailable',e));
 
 function line(points,color,dashed){
@@ -421,18 +1069,27 @@ function applyArt(){
   bdG.visible=!ART&&el('showRaw').checked;
   wf.visible=!ART&&el('showWf').checked;
   if(contour)contour.visible=!ART&&el('showCt').checked;
+  syncShadows();
   ambient.intensity=ART?1.05:1.35;
   sun.intensity=ART?1.35:1.7;
   sun.color.setHex(ART?0xfff1dc:0xffffff);
-  const low=(PALETTES[PAL]||PALETTES.autumn)[0][1];
-  shellMat.color.setRGB(low[0]*1.1+.08,low[1]*1.1+.08,low[2]*1.1+.08);
+  if(!EDGE_ON){
+    const low=(PALETTES[PAL]||PALETTES.autumn)[0][1];
+    shellMat.color.setRGB(low[0]*1.1+.08,low[1]*1.1+.08,low[2]*1.1+.08);
+  }
   recolor(); applyMode();
   try{localStorage.setItem('terrain_hd_art_v1',
-    JSON.stringify({art:ART,pal:PAL,base:el('base').checked,ex:+el('ex').value}));}catch(e){}
+    JSON.stringify({v:2,art:ART,pal:PAL,base:el('base').checked,ex:+el('ex').value,gsh:GSH?1:0}));}catch(e){}
 }
 el('artMode').onchange=e=>{ART=e.target.value==='art';applyArt();};
 el('pal').onchange=e=>{PAL=e.target.value;applyArt();};
 el('base').onchange=applyArt;
+/* 柔影开关只改可见性：不能走 applyArt()，否则每次勾选都白跑一遍 recolor()（6329 顶点 + 404 点卫星采样） */
+el('gsh').onchange=e=>{
+  GSH=e.target.checked; syncShadows();
+  try{const a=JSON.parse(localStorage.getItem('terrain_hd_art_v1')||'{}');
+      a.gsh=GSH?1:0;localStorage.setItem('terrain_hd_art_v1',JSON.stringify(a));}catch(err){}
+};
 el('ex').oninput=e=>{const v=+e.target.value;group.scale.y=v;
   el('exVal').textContent=v.toFixed(1)+'×';syncBase();
   try{const a=JSON.parse(localStorage.getItem('terrain_hd_art_v1')||'{}');
@@ -451,6 +1108,108 @@ if(location.search.indexOf('top')>=0){
   el('topView').onclick=()=>{location.href=location.pathname;};
 }
 applyArt();
+/* 出图/自检用：卫星模式下页面会保留 CAD 网格，成片里没有，截图前可以先关掉 */
+window.__hideGrid = ()=>{ grid.visible=false; if(contour)contour.visible=false; };
+
+/* 侧壁体检：流形 / 最小面积 / 体积比（对直壁棱柱）。自检脚本与手调都用它 */
+window.__shellProbe = function(){
+  const flat = a => (typeof a[0]==='number') ? a : (function(){const o=[];a.forEach(t=>o.push(t[0],t[1],t[2]));return o;})();
+  const topF = flat(TOPTRIS);
+  const shF = EDGE_ON ? SH.idx : flat(D.shell_tris);
+  const V = i => [pos[i*3], pos[i*3+1], pos[i*3+2]];
+  const edges = new Map();
+  const bump = (a,b)=>{const k=(a<b)?(a*100000+b):(b*100000+a); edges.set(k,(edges.get(k)||0)+1);};
+  const scan = arr => {for(let t=0;t<arr.length;t+=3){bump(arr[t],arr[t+1]);bump(arr[t+1],arr[t+2]);bump(arr[t+2],arr[t]);}};
+  scan(topF); scan(shF);
+  let bad=0; edges.forEach(c=>{if(c!==2)bad++;});
+  const capN = EDGE_ON ? (EP.thk>0 ? topF.length/3 : R) : 314;
+  const capFirst = EDGE_ON && EP.thk>0;
+  const wallN = EDGE_ON ? (NRS-1)*R*2 : Math.max(0, shF.length/3-314);
+  let minA=Infinity, minAt=null, vol=0, tiny=0, flipW=0, flipC=0, volWall=0, volCap=0;
+  for(let t=0;t<shF.length;t+=3){
+    const a=V(shF[t]), b=V(shF[t+1]), c=V(shF[t+2]);
+    const ux=b[0]-a[0], uy=b[1]-a[1], uz=b[2]-a[2];
+    const vx=c[0]-a[0], vy=c[1]-a[1], vz=c[2]-a[2];
+    const cx=uy*vz-uz*vy, cy=uz*vx-ux*vz, cz=ux*vy-uy*vx;
+    const A=0.5*Math.hypot(cx,cy,cz);
+    if(A<1)tiny++;
+    if(A<minA){minA=A; minAt=[Math.round((a[0]+b[0]+c[0])/3), Math.round((a[1]+b[1]+c[1])/3), Math.round((a[2]+b[2]+c[2])/3)];}
+    const term=(a[0]*(b[1]*c[2]-b[2]*c[1]) + a[1]*(b[2]*c[0]-b[0]*c[2]) + a[2]*(b[0]*c[1]-b[1]*c[0]))/6;
+    vol+=term;
+    const i3=t/3;
+    const isCap = capFirst ? (i3<capN) : (i3>=wallN);
+    if(isCap){ volCap+=term; if(cy>0)flipC++; }
+    else{
+      volWall+=term;
+      const ccx=(a[0]+b[0]+c[0])/3, ccz=(a[2]+b[2]+c[2])/3;
+      if(cx*ccx+cz*ccz<0)flipW++;
+    }
+  }
+  const volTop = (()=>{let v=0;for(let t=0;t<topF.length;t+=3){const a=V(topF[t]),b=V(topF[t+1]),c=V(topF[t+2]);
+    v += (a[0]*(b[1]*c[2]-b[2]*c[1]) + a[1]*(b[2]*c[0]-b[0]*c[2]) + a[2]*(b[0]*c[1]-b[1]*c[0]))/6;}return v;})();
+  let vref=0, area=0;
+  const dx=M.width_m/NX, dz=M.height_m/NY;
+  for(let i=0;i<NX;i++)for(let j=0;j<NY;j++){
+    const a=D.verts[i*NGY+j][1], b=D.verts[(i+1)*NGY+j][1];
+    const c=D.verts[(i+1)*NGY+j+1][1], d=D.verts[i*NGY+j+1][1];
+    vref += ((a+b+c+d)/4 - BASE)*dx*dz;
+    area += dx*dz;
+  }
+  /* 等厚切片的理论体积 = 厚度 × 投影面积；平底 = ∫(y-BASE)，两者都能当回归锚点 */
+  if(EP.thk>0) vref = EP.thk*area;
+  vol += volTop;
+  /* 等厚自检：边界上「底面 - 顶面」必须严格等于 -thk */
+  let bdMax=0;
+  if(EDGE_ON && EP.thk>0){
+    for(let k=0;k<R;k++){
+      const v=BND[k].vid;
+      bdMax=Math.max(bdMax, Math.abs((pos[(TP+v)*3+1]-pos[v*3+1])+EP.thk));
+    }
+  }
+  let yMin=1e9,yMax=-1e9,shMin=1e9,shMax=-1e9;
+  for(let i=0;i<NV;i++){const y=pos[i*3+1]; if(y<yMin)yMin=y; if(y>yMax)yMax=y;}
+  if(EDGE_ON){for(let i=0;i<EXTRA;i++){const y=pos[(SH.base+i)*3+1]; if(y<shMin)shMin=y; if(y>shMax)shMax=y;}}
+  return {edge:EDGE_ON?1:0, verts:NV, shellTris:shF.length/3, tris:(topF.length+shF.length)/3,
+          nonmanifold:bad, minArea:+minA.toFixed(2), tiny:tiny, minAt:minAt,
+          yMin:+yMin.toFixed(1), yMax:+yMax.toFixed(1),
+          shY:[+shMin.toFixed(1), +shMax.toFixed(1)],
+          vol:Math.round(vol), volRef:Math.round(vref),
+          volTop:Math.round(volTop), volWall:Math.round(volWall), volCap:Math.round(volCap),
+          flipWall:flipW, flipCap:flipC, nWall:wallN,
+          ring:R, capTri:capN, bottomDelta:+bdMax.toFixed(3), ccw:LOOP_CCW,
+          volRatio:+(vol/vref).toFixed(4), qs:window.__edgeQS()};
+};
+
+/* 接地柔影体检：可见性 / 贴地高度 / 羽化宽度。featherM 是羽化是否失控的唯一客观锚点 */
+window.__gshProbe=function(){
+  if(!GSH_CACHE){
+    const d=GSH_CTX.getImageData(0,0,GCW,GCH).data;
+    const A=(x,z)=>{
+      const X=Math.round((x-GSX0)/GMPP), Z=Math.round((z-GSZ0)/GMPP);
+      if(X<0||Z<0||X>=GCW||Z>=GCH) return 0;
+      return d[(Z*GCW+X)*4+3]/255;
+    };
+    let nz=0; for(let i=3;i<d.length;i+=4) if(d[i]>8) nz++;
+    /* 东侧直边上 x 最大的点（|z|<20），用来量边界与羽化 */
+    let ex=-1e9, ez=0;
+    for(let k=0;k<R;k++){
+      const p=gshXZ(k);
+      if(Math.abs(p[1])<20 && p[0]>ex){ ex=p[0]; ez=p[1]; }
+    }
+    let feather=0;
+    for(let m=2;m<GSH_MARGIN;m+=2){ if(A(ex+m,ez)<0.05){ feather=m; break; } }
+    GSH_CACHE={ nz:+(nz/(GCW*GCH)).toFixed(4), aC:+A(0,0).toFixed(3),
+      aEdge:+A(ex-8,ez).toFixed(3), aCorner:+A(GSX0+4,GSZ0+4).toFixed(3),
+      featherM:feather, bndX:+ex.toFixed(1) };
+  }
+  group.updateMatrixWorld(true);
+  const wp=new THREE.Vector3(); gshMesh.getWorldPosition(wp);
+  return Object.assign({ on:GSH?1:0, vis:gshMesh.visible?1:0,
+    localY:+gshMesh.position.y.toFixed(2), worldY:+wp.y.toFixed(2),
+    ex:+group.scale.y.toFixed(2), base:baseGroup.visible?1:0, soft:softShadow.visible?1:0,
+    plane:[+GSW.toFixed(1),+GSD.toFixed(1)], canvas:[GCW,GCH],
+    mPerPx:+GMPP.toFixed(3), ring:GSH_RING, op:+gshMat.opacity.toFixed(2) }, GSH_CACHE);
+};
 
 function exportGroup(){
   const g=new THREE.Group();
